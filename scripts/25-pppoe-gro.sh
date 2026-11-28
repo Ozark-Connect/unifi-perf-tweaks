@@ -25,7 +25,7 @@
 # PPP interface: PPP_IFACE below or the first line of /data/pppoe-gro/ppp_iface
 # (ppp0 for a PPPoE WAN1, ppp1 for WAN2, ...).
 # Revert: stop downloads, rmmod pppoe_gro; or create the disable file.
-# Target: UCG-Fiber, UniFi OS 6.0.11, 6.0.12, 6.0.13, 6.0.15, 6.0.16, 6.0.17, 6.0.19, kernel 5.4.213-ui-ipq9574, module v0.4
+# Target: UCG-Fiber, UniFi OS 6.0.11, 6.0.12, 6.0.13, 6.0.15, 6.0.16, 6.0.17, 6.0.19, 6.1.7, kernel 5.4.213-ui-ipq9574, module v0.4
 
 SCRIPT_NAME="pppoe-gro"
 BASE_DIR="/data/pppoe-gro"
@@ -57,6 +57,7 @@ VERIFIED_BUILDS='
 #5.4.213 SMP PREEMPT Wed Oct 28 10:48:38 CST 2026|e4196f81c6df6b2367587267203835f0d36f445470b22ccfdff87b5abd361260|a40760e023b9b9f0da2bd760ac6ef7f81a4694a04c6327e61ca30e7d67c60bae|7206e0e2fae2c91a0183001e276cbd97f99d2635cdebcd69dd7b99447001210a
 #5.4.213 SMP PREEMPT Tue Nov 3 11:27:33 CST 2026|e4196f81c6df6b2367587267203835f0d36f445470b22ccfdff87b5abd361260|a40760e023b9b9f0da2bd760ac6ef7f81a4694a04c6327e61ca30e7d67c60bae|7206e0e2fae2c91a0183001e276cbd97f99d2635cdebcd69dd7b99447001210a
 #5.4.213 SMP PREEMPT Thu Nov 19 22:30:58 CST 2026|e4196f81c6df6b2367587267203835f0d36f445470b22ccfdff87b5abd361260|a40760e023b9b9f0da2bd760ac6ef7f81a4694a04c6327e61ca30e7d67c60bae|7206e0e2fae2c91a0183001e276cbd97f99d2635cdebcd69dd7b99447001210a
+#5.4.213 SMP PREEMPT Wed Nov 25 19:41:36 CST 2026|cefe64938e7efa32d2cc45bc199dc090b1d315a07025e2e910ab0954bff7822a|a40760e023b9b9f0da2bd760ac6ef7f81a4694a04c6327e61ca30e7d67c60bae|90840acf1657c2138fa1f1ca6384cd86cc1fe8b157984968b180e3faa3f3dff2
 '
 EXP_MODULE_SHA="2acd7a1b7921364a2460670d06c382a7f6772faf7e7508431f696da454567875"  # pppoe_gro.ko v0.4 (modules/pppoe-gro/build.sh)
 
