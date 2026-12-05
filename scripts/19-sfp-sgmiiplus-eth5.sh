@@ -16,6 +16,9 @@
 # redials on its own. Turn it off with /data/sfp-sgmiiplus/no-pppd-hup (all
 # ports) or /data/sfp-sgmiiplus/no-pppd-hup-eth5. Without PPPoE on the port
 # nothing changes.
+# The background run gets its own transient systemd unit (sfp-sgmiiplus-<port>),
+# so a failing or restarted udm-boot does not take it down. A later run finds a
+# loaded hold module and watches it again instead of leaving it unwatched.
 # Target: UCG-Fiber / UXG-Fiber, kernel 5.4.213-ui-ipq9574.
 
 SCRIPT_NAME="sfp-sgmiiplus-eth5"
@@ -34,6 +37,9 @@ HOLD_SECS=45
 LINK_TIMEOUT=180
 WATCH_INTERVAL=5
 MAX_RERUNS=3
+BUDGET_FILE="/run/${MODULE_NAME}.reruns"
+UNIT_NAME="sfp-sgmiiplus-${IFACE}"
+SYSTEMD_RUNTIME_DIR="/run/systemd/system"
 HOLD_MODE=0
 if [ "$1" = "--rerun" ] && [ "$3" = "1" ]; then
     # Internal recovery retains the boot-time choice even if a flag is removed.
@@ -129,10 +135,122 @@ watch_for_new_sfp() {
     done
 }
 
-# Re-exec in background so on_boot.d doesn't block waiting for carrier
+# Monotonic seconds survive re-exec and are not affected by wall-clock changes.
+monotonic_seconds() {
+    read uptime ignored < /proc/uptime || return 1
+    case "${uptime%%.*}" in
+        ''|*[!0-9]*) return 1 ;;
+        *) echo "${uptime%%.*}" ;;
+    esac
+}
+
+# Hold watcher: watches SFP identity and the 2.5G link of the loaded module.
+# Expects SFP_ID and last_pcs_up; never returns.
+hold_watch() {
+    nolink=0
+    while :; do
+        sleep ${WATCH_INTERVAL}
+        lsmod | grep -q "${MODULE_NAME}" || { log "Module was removed; watcher stops"; exit 0; }
+
+        now_id=$(sfp_id)
+        reason=""
+        new_sfp=0
+        if [ -n "${now_id}" ] && [ "${now_id}" != "${SFP_ID}" ]; then
+            log "SFP changed to $(sfp_name); watching its 2.5G link without reloading"
+            SFP_ID="${now_id}"
+            nolink=0
+            # Start this SFP's timer at this observation, but retain the
+            # overall outage timer so unstable EEPROM identities cannot defer recovery.
+            new_sfp=1
+        fi
+        now=$(monotonic_seconds) || { log "ERROR: cannot read monotonic time"; remove_module; exit 1; }
+        if [ "$(pcs_link)" = "0" ]; then
+            nolink_total=$((now - last_pcs_up))
+            [ $new_sfp -eq 1 ] || nolink=$((nolink + WATCH_INTERVAL))
+            [ $nolink -ge $LINK_TIMEOUT ] && reason="no 2.5G link for ${LINK_TIMEOUT}s"
+            [ $nolink_total -ge $((2 * LINK_TIMEOUT)) ] && reason="no 2.5G link for $((2 * LINK_TIMEOUT))s across SFP identities"
+        else
+            nolink=0
+            last_pcs_up="${now}"
+        fi
+        [ -z "${reason}" ] && continue
+
+        log "${reason}; removing ${MODULE_NAME} and running the load procedure again"
+        remove_module
+        exec "$0" --rerun "${RERUN_TIMES}" "${HOLD_MODE}"
+    done
+}
+
+# True if the loaded module reports active hold and can report the link
+module_hold_active() {
+    case "$(cat "${PARAM_DIR}/hold" 2>/dev/null)" in
+        Y|1) ;;
+        *) return 1 ;;
+    esac
+    [ -r "${PARAM_DIR}/pcs_link" ]
+}
+
+# A hold module is loaded but this run did not load it: its watcher is gone
+# (killed with udm-boot's control group, stopped by hand). Hold keeps stock SFP
+# recovery off, so the module must not stay unwatched. The loaded module is the
+# boot-time choice; flags changed since then do not matter. Never returns.
+adopt_hold_module() {
+    HOLD_MODE=1
+    take_lock
+    case $? in
+        1|2)
+            if [ -z "${lock_error}" ]; then
+                log "Another run is active (${LOCK_FILE} held). Nothing to do."
+                exit 0
+            fi
+            log "ERROR: ${lock_error}; loaded hold module stays without watcher"
+            exit 1
+            ;;
+    esac
+    if ! lsmod | grep -q "${MODULE_NAME}" || ! module_hold_active; then
+        log "Module ${MODULE_NAME} was removed meanwhile. Nothing to do."
+        exit 0
+    fi
+    SFP_ID=$(sfp_id)
+    last_pcs_up=$(monotonic_seconds) || { log "ERROR: cannot read monotonic time"; exit 1; }
+    log "Module ${MODULE_NAME} already loaded with hold; watching ${IFACE} again"
+    hold_watch
+}
+
+# Re-exec in background so on_boot.d doesn't block waiting for carrier. With
+# systemd the background run gets a transient unit of its own: started with
+# nohup alone it stays in the caller's control group and dies with it, for
+# example when another on_boot.d script fails or udm-boot is restarted.
 case "$1" in
     --bg|--rerun) ;;
     *)
+        if [ -d "${SYSTEMD_RUNTIME_DIR}" ] && command -v systemd-run >/dev/null 2>&1; then
+            self=""
+            case "$0" in
+                /*) self="$0" ;;
+                */*) self_dir=$(CDPATH='' cd -- "${0%/*}" 2>/dev/null && pwd) && self="${self_dir%/}/${0##*/}" ;;
+                *) self="${PWD%/}/$0" ;;
+            esac
+            case "$(systemctl is-active "${UNIT_NAME}.service" 2>/dev/null)" in
+                active|activating|reloading|refreshing)
+                    log "${UNIT_NAME}.service is already running. Nothing to do."
+                    exit 0
+                    ;;
+            esac
+            if [ -z "${self}" ]; then
+                run_error="cannot resolve the path of $0"
+            elif run_error=$(systemd-run --unit="${UNIT_NAME}" --collect --quiet --no-block \
+                --description="SGMII+ 2.5G loader for ${IFACE}" "${self}" --bg 2>&1); then
+                exit 0
+            fi
+            # The unit exists (running, or its start job still queued): never
+            # start a second loader next to it
+            if [ "$(systemctl show -p LoadState --value "${UNIT_NAME}.service" 2>/dev/null)" = "loaded" ]; then
+                log "${UNIT_NAME}.service exists already. Nothing to do."
+                exit 0
+            fi
+            log "WARNING: systemd-run failed ($(printf '%s' "${run_error}" | tr '\n' ' ')); starting without a unit of its own"
+        fi
         nohup "$0" --bg >/dev/null 2>&1 &
         exit 0
         ;;
@@ -165,7 +283,7 @@ take_lock() {
         lock_error="flock is required"
         return 2
     fi
-    if [ "${RUN_MODE}" != "--rerun" ] || ! { : >&8; } 2>/dev/null; then
+    if [ "${RUN_MODE}" != "--rerun" ] || ! { command : >&8; } 2>/dev/null; then
         if ! { command exec 8>>"${LOCK_FILE}"; } 2>/dev/null; then
             lock_error="${LOCK_FILE} not writable"
             return 2
@@ -206,6 +324,7 @@ if [ ! -f "${MODULE_FILE}" ]; then
 fi
 
 if lsmod | grep -q "${MODULE_NAME}"; then
+    module_hold_active && adopt_hold_module
     log "Module ${MODULE_NAME} already loaded. Nothing to do."
     exit 0
 fi
@@ -221,38 +340,50 @@ if [ "${HOLD_MODE}" -eq 1 ] && [ ! -r "${CLOCK_PATH}" ]; then
     exit 1
 fi
 
-# Monotonic seconds survive re-exec and are not affected by wall-clock changes.
-monotonic_seconds() {
-    read uptime ignored < /proc/uptime || return 1
-    case "${uptime%%.*}" in
-        ''|*[!0-9]*) return 1 ;;
-        *) echo "${uptime%%.*}" ;;
-    esac
+# Called under the lock. Without a writable ${BUDGET_FILE} the budget still
+# travels with the re-exec arguments, as it did before the file existed.
+save_budget() {
+    if ! { echo "$1" > "${BUDGET_FILE}.tmp" && mv -f "${BUDGET_FILE}.tmp" "${BUDGET_FILE}"; } 2>/dev/null; then
+        rm -f "${BUDGET_FILE}.tmp" 2>/dev/null
+        log "WARNING: cannot write ${BUDGET_FILE}; the recovery budget does not survive a restart of the loader"
+    fi
 }
 
 # Every automatic entry shares this gate, including stock-1G watchers and
 # SFP changes. One recovery run may still make MAX_ATTEMPTS load attempts.
+# The admission times live in ${BUDGET_FILE} (monotonic, cleared by a reboot),
+# so a new loader process cannot start with a fresh budget. The re-exec
+# arguments carry the same list; both are merged. A fresh run (boot, manual
+# start) is not counted, but waits like a recovery while the budget is used up.
 admit_recovery() {
-    [ "${RUN_MODE}" = "--rerun" ] || return 0
+    if [ "${RUN_MODE}" != "--rerun" ]; then
+        [ -s "${BUDGET_FILE}" ] || return 0
+    fi
     now=$(monotonic_seconds) || { log "ERROR: cannot read monotonic time"; exit 1; }
     recent=""
     oldest=""
-    for t in ${RERUN_TIMES}; do
-        case "$t" in ''|*[!0-9]*) continue ;; esac
+    for t in $(cat "${BUDGET_FILE}" 2>/dev/null) ${RERUN_TIMES}; do
+        # Plain decimal only: a leading zero would be octal or invalid in $(( ))
+        case "$t" in ''|*[!0-9]*|0?*) continue ;; esac
+        [ "$t" -le "${now}" ] 2>/dev/null || continue
+        case " ${recent} " in *" $t "*) continue ;; esac
         if [ $((now - t)) -lt 3600 ]; then
             recent="${recent} ${t}"
-            [ -n "${oldest}" ] || oldest="$t"
+            if [ -z "${oldest}" ] || [ "$t" -lt "${oldest}" ]; then oldest="$t"; fi
         fi
     done
     set -- ${recent}
     if [ $# -ge ${MAX_RERUNS} ]; then
+        save_budget "${recent}"
         remaining=$((3600 - now + oldest))
         log "Recovery budget (${MAX_RERUNS}/h) used up; leaving stock SGMII 1G for ${remaining}s"
         sleep "${remaining}"
         exec "$0" --rerun "${recent}" "${HOLD_MODE}"
         exit 1
     fi
+    [ "${RUN_MODE}" = "--rerun" ] || return 0
     RERUN_TIMES="${recent} ${now}"
+    save_budget "${RERUN_TIMES}"
 }
 
 # ─── Never take over an empty cage ───
@@ -746,35 +877,4 @@ log "Done; watching ${IFACE}"
 
 # ─── Hold: watch for SFP changes and lost 2.5G link ───
 
-nolink=0
-while :; do
-    sleep ${WATCH_INTERVAL}
-    lsmod | grep -q "${MODULE_NAME}" || { log "Module was removed; watcher stops"; exit 0; }
-
-    now_id=$(sfp_id)
-    reason=""
-    new_sfp=0
-    if [ -n "${now_id}" ] && [ "${now_id}" != "${SFP_ID}" ]; then
-        log "SFP changed to $(sfp_name); watching its 2.5G link without reloading"
-        SFP_ID="${now_id}"
-        nolink=0
-        # Start this SFP's timer at this observation, but retain the
-        # overall outage timer so unstable EEPROM identities cannot defer recovery.
-        new_sfp=1
-    fi
-    now=$(monotonic_seconds) || { log "ERROR: cannot read monotonic time"; remove_module; exit 1; }
-    if [ "$(pcs_link)" = "0" ]; then
-        nolink_total=$((now - last_pcs_up))
-        [ $new_sfp -eq 1 ] || nolink=$((nolink + WATCH_INTERVAL))
-        [ $nolink -ge $LINK_TIMEOUT ] && reason="no 2.5G link for ${LINK_TIMEOUT}s"
-        [ $nolink_total -ge $((2 * LINK_TIMEOUT)) ] && reason="no 2.5G link for $((2 * LINK_TIMEOUT))s across SFP identities"
-    else
-        nolink=0
-        last_pcs_up="${now}"
-    fi
-    [ -z "${reason}" ] && continue
-
-    log "${reason}; removing ${MODULE_NAME} and running the load procedure again"
-    remove_module
-    exec "$0" --rerun "${RERUN_TIMES}" "${HOLD_MODE}"
-done
+hold_watch

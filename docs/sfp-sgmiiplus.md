@@ -402,6 +402,13 @@ unbounded loop would flap the WAN forever. Worst case the loop runs ~7 minutes a
 initial carrier wait, bouncing the port up to five times. It runs in the background, so
 `on_boot.d` is never blocked.
 
+The background run is started as a transient systemd unit of its own
+(`sfp-sgmiiplus-eth6.service` / `sfp-sgmiiplus-eth5.service`), so it does not end when
+another on_boot.d script fails or udm-boot is restarted. `systemctl status
+sfp-sgmiiplus-eth6` shows it while it runs; in default mode the unit is gone after the
+load. If the unit is already running, a second start does nothing. Without
+`systemd-run` the loader falls back to `nohup`.
+
 ### Optional hold monitoring (both ports)
 
 With a hold flag, the matching loader passes `hold=1` and checks the effective
@@ -423,12 +430,19 @@ In hold mode, each loader:
   since the last observed link so unstable identities cannot postpone recovery;
 - admits at most three automatic recovery runs per rolling hour, using monotonic
   uptime. The initial boot run does not count; each run has at most five load
-  attempts. When the budget is full, the module stays off until an entry expires;
+  attempts. When the budget is full, the module stays off until an entry expires.
+  The admission times are kept in `/run/<module>.reruns` (cleared by a reboot), so
+  a new loader process does not start with a fresh budget: a loader started by
+  hand while the budget is used up waits like a recovery run;
+- takes over the watching when it finds a module with active hold already loaded
+  (for example after `systemctl restart udm-boot`) instead of exiting, whatever the
+  flags say now. A loaded module without hold is left alone;
 - requires a writable instance lock and `flock`, held across re-exec, plus a
   readable clock path. A missing prerequisite stops hold setup; losing the clock
   path during verification is not counted as success.
 
-With no flag, none of this EEPROM polling or persistent watching runs, and the
+With no flag, none of this EEPROM polling or persistent watching runs (except
+for the takeover of a hold module that is already loaded), and the
 loader retains its existing default clock retry path without an extra `flock`
 requirement. An SFP event may therefore revert the SerDes to 1G while the port is
 still excluded from polling and the speed cache stays at 2500. Working 1G traffic
@@ -505,7 +519,9 @@ every run and again right before the signal; they do not need a reboot.
 Hardware acceptance of the new mode split is pending: boot and SFP-event recovery
 on both ports, default mode alongside one hold port, planned-reboot rollback and
 24-hour operation. The earlier v5.1 results and historical OS tables are not a
-substitute for these checks. Build hashes and test results must come from the
+substitute for these checks. The transient unit, the takeover of a loaded hold module
+and the budget file are covered by the host tests below; on hardware they are
+still untested (boot, `systemctl restart udm-boot`, a failing on_boot.d script). Build hashes and test results must come from the
 final artifacts; none are claimed here in advance.
 
 Host regression tests require Python 3, a C compiler, a POSIX shell and Git with
