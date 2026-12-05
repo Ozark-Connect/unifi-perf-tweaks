@@ -92,6 +92,24 @@ elif name == 'cat':
         except OSError: sys.exit(1)
 elif name == 'ip':
     if (root / 'ppp_ipv4').exists(): print('5: ppp0    inet 192.0.2.1 peer 192.0.2.254/32 scope global ppp0')
+elif name == 'systemctl' and sys.argv[-1].startswith('sfp-sgmiiplus-') and sys.argv[1] == 'show':
+    assert sys.argv[1:] == ['show', '-p', 'LoadState', '--value', 'sfp-sgmiiplus-' + os.environ['LOADER_TEST_PORT'] + '.service'], sys.argv
+    # 'loaded' while the unit exists, also with only its start job queued
+    load_state = (root / 'unit_load_state').read_text().strip() if (root / 'unit_load_state').exists() else 'not-found'
+    event('unit_load_state ' + load_state); print(load_state)
+elif name == 'systemctl' and sys.argv[-1].startswith('sfp-sgmiiplus-'):
+    assert sys.argv[1:] == ['is-active', 'sfp-sgmiiplus-' + os.environ['LOADER_TEST_PORT'] + '.service'], sys.argv
+    states = (root / 'unit_states').read_text().split() if (root / 'unit_states').exists() else []
+    # one state per call; the last one repeats
+    state = states[0] if states else 'inactive'
+    if len(states) > 1: (root / 'unit_states').write_text(' '.join(states[1:]))
+    event('unit_state ' + state); print(state); sys.exit(0 if state == 'active' else 3)
+elif name == 'systemd-run':
+    event('systemd-run ' + json.dumps(sys.argv[1:]))
+    if (root / 'systemd_run_fails').exists():
+        print('Failed to start transient service unit: ' + (root / 'systemd_run_fails').read_text(), file=sys.stderr); sys.exit(1)
+elif name == 'nohup':
+    event('nohup ' + json.dumps(sys.argv[1:]))
 elif name == 'systemctl':
     pending = root / 'boot_activating'
     if pending.exists():
@@ -119,7 +137,7 @@ while True: time.sleep(0.05)
 
 
 class World:
-    def __init__(self, scenario='normal', end=600, missing_clock=False, missing_flock=False, bad_lock=False, port='eth6', flag='port', module_api='new', source_text=None, carrier='1', pppd=None):
+    def __init__(self, scenario='normal', end=600, missing_clock=False, missing_flock=False, bad_lock=False, port='eth6', flag='port', module_api='new', source_text=None, carrier='1', pppd=None, systemd=True, bad_budget=False):
         self.temp = tempfile.TemporaryDirectory(prefix='sgmiiplus-loader-')
         self.root = Path(self.temp.name)
         self.port = port
@@ -130,7 +148,10 @@ class World:
         stub.write_text(STUB.replace('PYTHON', sys.executable, 1)); stub.chmod(0o755)
         for name in ('flock', 'sleep', 'date', 'lsmod', 'insmod', 'rmmod', 'ethtool', 'cat', 'ip', 'systemctl'):
             if name != 'flock' or not missing_flock: (self.bin / name).symlink_to(stub)
-        for name in ('grep', 'awk', 'tr', 'head'):
+        (self.bin / 'nohup').symlink_to(stub)
+        if systemd:
+            (self.bin / 'systemd-run').symlink_to(stub); (self.root / 'systemd').mkdir()
+        for name in ('grep', 'awk', 'tr', 'head', 'mv'):
             (self.bin / name).symlink_to(shutil.which(name))
         self.pppd = None
         for d in ('peers', 'pppd_run', 'proc'): (self.root / d).mkdir()
@@ -181,6 +202,8 @@ class World:
             'PPPOE_PROC="/proc/net/pppoe"': f'PPPOE_PROC="{self.root / "pppoe"}"',
             'PROC_DIR="/proc"': f'PROC_DIR="{self.root / "proc"}"',
             'HUP_STAMP_FILE="/run/${MODULE_NAME}.pppd-hup"': f'HUP_STAMP_FILE="{self.root / "hup-stamp"}"',
+            'BUDGET_FILE="/run/${MODULE_NAME}.reruns"': f'BUDGET_FILE="{self.root / ("missing/reruns" if bad_budget else "reruns")}"',
+            'SYSTEMD_RUNTIME_DIR="/run/systemd/system"': f'SYSTEMD_RUNTIME_DIR="{self.root / "systemd"}"',
         }
         for old, new in replacements.items():
             if source_text is None and old != '/proc/uptime': assert old in script, old
@@ -188,10 +211,13 @@ class World:
         self.script = self.root / 'loader.sh'; self.script.write_text(script); self.script.chmod(0o755)
         self.env = dict(os.environ, LOADER_TEST_ROOT=str(self.root), LOADER_TEST_MODULE=self.module, LOADER_TEST_PORT=port, PATH=str(self.bin))
         self.processes = []
-    def start(self, delay='0'):
+    def start(self, delay='0', args=('--bg',), script=None, cwd=None):
         env = dict(self.env, LOADER_TEST_SLEEP=delay)
-        p = subprocess.Popen(['/bin/sh', str(self.script), '--bg'], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p = subprocess.Popen(['/bin/sh', script or str(self.script), *args], env=env, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.processes.append(p); return p
+    def set_state(self, **values):
+        import json
+        s = self.state(); s.update(values); self.state_path.write_text(json.dumps(s))
     def finish(self, p):
         out, err = p.communicate(timeout=90)
         assert not out and not err, (out, err)
@@ -520,6 +546,150 @@ class LoaderTests(unittest.TestCase):
         self.assertNotIn('sighup', self.events(w))
         self.assertIn('cannot write', w.log())
         self.assertEqual(w.state()['loads'], 1)
+
+
+    # ─── own systemd unit, adoption of a loaded hold module, budget file ───
+    def unit(self): return 'sfp-sgmiiplus-' + self.PORT
+    def spawn_events(self, w, nohup=False, **kw):
+        self.assertEqual(w.finish(w.start(args=(), **kw)), 0)
+        # nohup runs in the background and may record its call after the loader has exited
+        deadline = time.monotonic() + 5
+        while nohup and 'nohup' not in (w.root / 'events').read_text() and time.monotonic() < deadline: time.sleep(0.01)
+        return (w.root / 'events').read_text().splitlines()
+    def test_spawn_uses_a_transient_unit(self):
+        import json
+        for flag in ('none', 'port'):
+            with self.subTest(flag=flag):
+                w = self.world(flag=flag); events = self.spawn_events(w)
+                self.assertEqual(events[0], 'unit_state inactive')
+                args = json.loads(events[1].split(' ', 1)[1])
+                self.assertEqual(len(events), 2)
+                self.assertIn('--unit=' + self.unit(), args); self.assertIn('--collect', args); self.assertIn('--no-block', args)
+                self.assertEqual(args[-2:], [str(w.script), '--bg'])
+                self.assertFalse((w.root / 'loader.log').exists())
+                self.assertEqual(w.state()['sleeps'], 0)
+    def test_spawn_passes_an_absolute_path(self):
+        import json
+        for script, cwd in (('loader.sh', 'root'), ('./loader.sh', 'root'), ('../loader.sh', 'bin')):
+            with self.subTest(script=script):
+                w = self.world(); events = self.spawn_events(w, script=script, cwd=str(w.root if cwd == 'root' else w.bin))
+                path = json.loads(events[1].split(' ', 1)[1])[-2]
+                self.assertTrue(path.startswith('/')); self.assertEqual(os.path.realpath(path), os.path.realpath(w.script))
+    def test_spawn_does_nothing_while_the_unit_runs(self):
+        for state in ('active', 'activating'):
+            with self.subTest(state=state):
+                w = self.world(); (w.root / 'unit_states').write_text(state)
+                self.assertEqual(self.spawn_events(w), ['unit_state ' + state])
+                self.assertIn(self.unit() + '.service is already running', w.log())
+    def test_spawn_without_systemd_uses_nohup(self):
+        import json
+        w = self.world(systemd=False); events = self.spawn_events(w, nohup=True)
+        self.assertEqual(events, ['nohup ' + json.dumps([str(w.script), '--bg'])])
+        w = self.world(); (w.root / 'systemd').rmdir(); events = self.spawn_events(w, nohup=True)
+        self.assertEqual(events, ['nohup ' + json.dumps([str(w.script), '--bg'])])
+    def test_spawn_falls_back_to_nohup_when_systemd_run_fails(self):
+        w = self.world(); (w.root / 'systemd_run_fails').write_text('Access denied')
+        events = self.spawn_events(w, nohup=True)
+        self.assertEqual([e.split()[0] for e in events], ['unit_state', 'systemd-run', 'unit_load_state', 'nohup'])
+        self.assertIn('WARNING: systemd-run failed (Failed to start transient service unit: Access denied)', w.log())
+    def test_spawn_does_not_fall_back_when_the_unit_exists(self):
+        # Another start won the race: its unit is running, or still inactive with
+        # the start job queued; systemd-run fails on the name either way
+        for state in ('active', 'inactive'):
+            with self.subTest(state=state):
+                w = self.world(); (w.root / 'systemd_run_fails').write_text('Unit sfp-sgmiiplus.service was already loaded or has a fragment file.')
+                (w.root / 'unit_states').write_text('inactive ' + state); (w.root / 'unit_load_state').write_text('loaded')
+                events = self.spawn_events(w)
+                time.sleep(0.3)  # a wrong nohup fallback would record its call in the background
+                events = (w.root / 'events').read_text().splitlines()
+                self.assertEqual([e.split()[0] for e in events], ['unit_state', 'systemd-run', 'unit_load_state'])
+                self.assertIn(self.unit() + '.service exists already. Nothing to do.', w.log())
+    def killed_watcher(self, end=400, **kw):
+        # The first run loads with hold and is killed while watching, as udm-boot's control group kill does
+        w = self.world(end=end, **kw); self.assertEqual(w.finish(w.start()), -signal.SIGTERM)
+        self.assertTrue(w.state()['loaded']); self.assertIn('Done; watching', w.log())
+        return w
+    def test_loaded_hold_module_is_watched_again(self):
+        for remove_flag in (False, True):
+            with self.subTest(remove_flag=remove_flag):
+                w = self.killed_watcher(scenario='budget_swaps')
+                if remove_flag: (w.root / ('hold-' + self.PORT)).unlink()
+                w.set_state(end=1000); w.finish(w.start())
+                self.assertIn('already loaded with hold; watching ' + self.PORT + ' again', w.log())
+                self.assertNotIn('Nothing to do', w.log())
+                # The link was lost at t=160; the adopted watcher recovers with hold=1
+                self.assertIn('no 2.5G link for 180s', w.log())
+                self.assertGreaterEqual(w.state()['loads'], 2)
+                for args in w.state()['insmod_args']: self.assertEqual(args[1:], ['hold=1'])
+                self.assertGreaterEqual((w.root / 'events').read_text().split().count('locked'), 2)
+    def test_adoption_keeps_a_working_link_loaded(self):
+        w = self.killed_watcher(); w.set_state(end=1500); w.finish(w.start())
+        self.assertIn('watching ' + self.PORT + ' again', w.log())
+        self.assertEqual(w.state()['loads'], 1); self.assertEqual(w.state()['remove_times'], [])
+    def test_adoption_respects_a_running_watcher(self):
+        w = self.world(end=10000); first = w.start(delay='0.03')
+        deadline = time.monotonic() + 30
+        while 'Done; watching' not in ((w.root / 'loader.log').read_text() if (w.root / 'loader.log').exists() else '') and time.monotonic() < deadline: time.sleep(0.05)
+        self.assertIn('Done; watching', w.log()); self.assertIsNone(first.poll())
+        (w.root / ('hold-' + self.PORT)).unlink()
+        self.assertEqual(w.finish(w.start()), 0)
+        self.assertIn('Another run is active', w.log()); self.assertNotIn('watching ' + self.PORT + ' again', w.log())
+        self.assertIsNone(first.poll())
+    def test_loaded_module_without_hold_is_left_alone(self):
+        for flag, api in (('none', 'new'), ('port', 'new'), ('port', 'legacy_ignore'), ('port', 'missing_pcs')):
+            with self.subTest(flag=flag, api=api):
+                w = self.world(flag=flag, module_api=api); w.set_state(loaded=True, hold_arg=api == 'missing_pcs')
+                self.assertEqual(w.finish(w.start()), 0)
+                self.assertTrue(w.log().endswith('already loaded. Nothing to do.\n'))
+                self.assertEqual(w.log().count('\n'), 1)
+                events = (w.root / 'events').read_text()
+                self.assertNotIn('ethtool', events); self.assertNotIn('pcs_read', events)
+                self.assertEqual(w.state()['sleeps'], 0)
+    def test_budget_survives_a_new_loader_process(self):
+        # Uninterrupted, budget_swaps admits recoveries until the budget is used up (see
+        # test_budget_survives_loaded_and_stock_watchers). Kill the loader after the
+        # second one; the adopting run must not start with a fresh budget.
+        w = self.world(scenario='budget_swaps', end=10000); p = w.start(delay='0.002')
+        deadline = time.monotonic() + 120
+        while w.state()['loads'] < 3 and time.monotonic() < deadline: time.sleep(0.01)
+        p.terminate(); p.communicate(timeout=5)
+        time.sleep(0.5)  # a stub the shell was running may still save its state
+        before = (w.root / 'reruns').read_text().split(); self.assertEqual(len(before), 2)
+        s = w.state(); w.set_state(end=s['now'] + 1500)
+        w.finish(w.start())
+        self.assertIn('Recovery budget (3/h) used up', w.log())
+        self.assertEqual(w.state()['loads'] - s['loads'] + (0 if s['loaded'] else -1), 1)
+    def test_budget_is_seeded_from_old_rerun_arguments(self):
+        # A watcher of the previous version execs the new file with its times as argument
+        w = self.world(scenario='fallback_swaps', end=700)
+        self.assertEqual(w.finish(w.start(args=('--rerun', ' 20 60 90', '1'))), -signal.SIGTERM)
+        self.assertEqual(w.state()['loads'], 0)
+        self.assertIn('Recovery budget (3/h) used up; leaving stock SGMII 1G for 3520s', w.log())
+        self.assertEqual((w.root / 'reruns').read_text().split(), ['20', '60', '90'])
+    def test_budget_file_is_validated_and_merged_with_arguments(self):
+        w = self.world(scenario='fallback_swaps', end=700)
+        # Garbage, times in the future, leading zeros (octal or invalid in $(( ))) and
+        # duplicates are dropped; the oldest entry is not the first one
+        (w.root / 'reruns').write_text('90 x 99999999999999999999999 5000 060 08 010 *\n-1 90\n')
+        self.assertEqual(w.finish(w.start(args=('--rerun', '60 20', '1'))), -signal.SIGTERM)
+        self.assertIn('Recovery budget (3/h) used up; leaving stock SGMII 1G for 3520s', w.log())
+        self.assertEqual(sorted((w.root / 'reruns').read_text().split(), key=int), ['20', '60', '90'])
+    def test_fresh_run_waits_while_the_budget_is_used_up(self):
+        # A loader started by hand (or a new unit) with the module unloaded is not
+        # counted, but it must not load while earlier recoveries used up the budget
+        w = self.world(end=700); (w.root / 'reruns').write_text('20 60 90\n')
+        self.assertEqual(w.finish(w.start()), -signal.SIGTERM)
+        self.assertEqual(w.state()['loads'], 0)
+        self.assertIn('Recovery budget (3/h) used up; leaving stock SGMII 1G for 3520s', w.log())
+    def test_fresh_run_within_the_budget_is_not_counted(self):
+        w = self.world(end=400); (w.root / 'reruns').write_text('20 60\n')
+        w.finish(w.start())
+        self.assertEqual(w.state()['loads'], 1); self.assertIn('2.5G SerDes link up', w.log())
+        self.assertEqual((w.root / 'reruns').read_text().split(), ['20', '60'])
+    def test_unwritable_budget_file_keeps_the_budget_in_the_arguments(self):
+        w = self.world(scenario='fallback_swaps', end=2200, bad_budget=True); w.finish(w.start())
+        self.assertEqual(w.state()['loads'], 4)
+        self.assertIn('Recovery budget', w.log()); self.assertIn('WARNING: cannot write', w.log())
 
 
 class Eth5LoaderTests(LoaderTests):
