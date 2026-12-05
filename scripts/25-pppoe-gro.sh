@@ -36,6 +36,8 @@ MARKER_FILE="${BASE_DIR}/loading.marker"
 WAN_DEV_FILE="${BASE_DIR}/wan_dev"
 PPP_IFACE_FILE="${BASE_DIR}/ppp_iface"
 LOCK_FILE="/run/${SCRIPT_NAME}.lock"
+UNIT_NAME="pppoe-gro"
+SYSTEMD_RUNTIME_DIR="/run/systemd/system"
 WAN_DEV="eth6"
 PPP_IFACE="ppp0"
 STABLE_SECS=60          # PPP_IFACE + session must be up this long without a break
@@ -89,20 +91,54 @@ session_on_wan() {
     return $found
 }
 
+# whole seconds since boot (monotonic, unlike date during the boot-time NTP sync)
+uptime_secs() {
+    read -r _up _idle 2>/dev/null < /proc/uptime || return 1
+    case "${_up%%.*}" in ''|*[!0-9]*) return 1 ;; esac
+    printf '%s\n' "${_up%%.*}"
+}
+
 module_sha() {
     sha256sum "${MODULE_FILE}" 2>/dev/null | cut -d' ' -f1
 }
 
-# Re-exec in background so on_boot.d does not block (absolute path for nohup).
-# Through sh, so a file without the executable bit (udm-boot sources those)
-# works too. Exit 0 in the foreground in every case: a non-zero exit fails the
-# udm-boot unit, and systemd then kills the background loaders of other scripts.
+# Re-exec in background so on_boot.d does not block. With systemd the
+# background run gets a transient unit of its own: started with nohup alone it
+# stays in udm-boot's control group and is killed with it (another on_boot.d
+# script fails, udm-boot is restarted), before the load or within the marker
+# hold. Through sh, so a file without the executable bit (udm-boot sources
+# those) works too. Exit 0 in the foreground in every case: a non-zero exit
+# fails the udm-boot unit.
 if [ "$1" != "--bg" ]; then
     mkdir -p "${BASE_DIR}"
     self=$(readlink -f "$0" 2>/dev/null)
     if [ -z "$self" ] || [ ! -f "$self" ]; then
         log "ERROR: cannot re-exec '$0' (not a file path). Run it by its full path."
         exit 0
+    fi
+    if [ -d "${SYSTEMD_RUNTIME_DIR}" ] && command -v systemd-run >/dev/null 2>&1; then
+        case "$(systemctl is-active "${UNIT_NAME}.service" 2>/dev/null)" in
+            active|activating|reloading|refreshing)
+                log "${UNIT_NAME}.service is already running (waiting, loading or holding the marker). Nothing to do."
+                exit 0
+                ;;
+        esac
+        start_unit() {
+            run_error=$(systemd-run --unit="${UNIT_NAME}" --collect --quiet --no-block \
+                --description="PPPoE GRO module loader" /bin/sh "$self" --bg 2>&1)
+        }
+        start_unit && exit 0
+        # A unit that has just stopped can stay loaded for a moment until
+        # systemd collects it: try once more before deciding
+        sleep 1
+        start_unit && exit 0
+        # The unit exists (running, stopping, or its start job still queued):
+        # never start a second loader next to it
+        if [ "$(systemctl show -p LoadState --value "${UNIT_NAME}.service" 2>/dev/null)" = "loaded" ]; then
+            log "${UNIT_NAME}.service exists already. Nothing to do."
+            exit 0
+        fi
+        log "WARNING: systemd-run failed ($(printf '%s' "${run_error}" | tr '\n' ' ')); starting without a unit of its own"
     fi
     nohup /bin/sh "$self" --bg >/dev/null 2>&1 &
     exit 0
@@ -248,7 +284,8 @@ fi
 MARKER_TOKEN="$$ $(date '+%s')"
 clear_own_marker() {
     [ "$(cat "${MARKER_FILE}" 2>/dev/null)" = "${MARKER_TOKEN}" ] || return 1
-    rm -f "${MARKER_FILE}"; sync
+    rm -f "${MARKER_FILE}" || return 1
+    sync
 }
 # An orderly stop (SIGTERM from systemd) between writing the marker and the
 # start of the holder below must not leave it behind; a crash still does.
@@ -262,21 +299,33 @@ if insmod "${MODULE_FILE}" wan_dev="${WAN_DEV}"; then
     st=$(cat /sys/module/pppoe_gro/initstate 2>/dev/null)
     if [ "$st" = "live" ]; then
         log "loaded OK (wan_dev=${WAN_DEV}), marker held for ${MARKER_HOLD_SECS}s"
-        # Hold the marker in the background. An orderly shutdown (SIGTERM from
-        # systemd) clears it, a crash or power loss does not. The lock is
-        # released here: the marker itself blocks a new load during the hold.
-        (
-            exec 9>&-
-            trap 'clear_own_marker && log "marker cleared (orderly stop within hold time)"; exit 0' TERM INT
-            sleep "${MARKER_HOLD_SECS}" &
-            wait $!
-            if clear_own_marker; then
-                log "marker cleared, module considered stable"
-            elif [ -e "${MARKER_FILE}" ]; then
-                log "marker belongs to a newer load, left in place"
-            fi
-        ) &
-        trap - TERM INT
+        # Hold the marker in this process, which stays the main process of
+        # the unit: a background holder would be stopped with the unit as
+        # soon as this shell exits, and clear the marker early. An orderly
+        # stop (SIGTERM from systemd) clears the marker, a crash or power
+        # loss does not. The lock is released before the hold (and before
+        # the sleep, which would inherit it): the marker itself blocks a new
+        # load during the hold.
+        # The hold runs on the monotonic clock: a sleep that ends early
+        # without a stop of this process (killed from outside, OOM) is
+        # restarted for the rest instead of releasing the marker early.
+        exec 9>&-
+        trap 'trap "" TERM INT; kill "$!" 2>/dev/null; clear_own_marker && log "marker cleared (orderly stop within hold time)"; exit 0' TERM INT
+        now=$(uptime_secs)
+        hold_end=$(( ${now:-0} + MARKER_HOLD_SECS ))
+        left=${MARKER_HOLD_SECS}
+        while [ "$left" -gt 0 ]; do
+            sleep "$left" &
+            wait "$!"
+            now=$(uptime_secs) || break  # no monotonic clock: one sleep only
+            left=$(( hold_end - now ))
+        done
+        trap '' TERM INT
+        if clear_own_marker; then
+            log "marker cleared, module considered stable"
+        elif [ -e "${MARKER_FILE}" ]; then
+            log "marker belongs to a newer load, left in place"
+        fi
         exit 0
     fi
     trap - TERM INT

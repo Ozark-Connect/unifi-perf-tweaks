@@ -109,9 +109,11 @@ First run without a reboot:
 ssh root@<gateway-ip> /data/on_boot.d/25-pppoe-gro.sh
 # The script waits until ppp0 (or ppp_iface) and the PPPoE session have been up for 60 s in a row (10 min at most), then loads
 ssh root@<gateway-ip> 'cat /var/log/pppoe-gro.log; lsmod | grep pppoe_gro'
+# pppoe-gro.service is active (running) while it waits and for 10 minutes after the load, then it is gone
+ssh root@<gateway-ip> 'systemctl status pppoe-gro'
 ```
 
-The script loads only if the running kernel build, kernel config, vendor `pppoe.ko` and `qca-nss-dp.ko` match a verified build and the module file matches its sha256. It checks the module hash again right before `insmod`. It writes `/data/pppoe-gro/loading.marker` before `insmod` (and does not load if it can't) and removes it 10 minutes later, or earlier on an orderly reboot or shutdown. Only a crash or power loss within those 10 minutes leaves the marker; the script then does not load again until you remove it. A second run while a load is less than 10 minutes old is refused for the same reason. A stop of the script itself during the load (for example `systemctl restart udm-boot`) also clears the marker; the log then says whether the module was already loaded, and that load has no boot-loop protection.
+The script loads only if the running kernel build, kernel config, vendor `pppoe.ko` and `qca-nss-dp.ko` match a verified build and the module file matches its sha256. It checks the module hash again right before `insmod`. It writes `/data/pppoe-gro/loading.marker` before `insmod` (and does not load if it can't) and removes it 10 minutes later, or earlier on an orderly reboot or shutdown. Only a crash or power loss within those 10 minutes leaves the marker; the script then does not load again until you remove it. The background run has its own systemd unit, `pppoe-gro.service`. It stays active from the start until the marker is removed, so a failing other boot script or a restart of udm-boot does not stop it. A second start while the unit is active does nothing and says so in the log. Without `systemd-run` the script falls back to `nohup` and then stops with udm-boot, as before. `systemctl stop pppoe-gro` during the load or the 10 minutes also clears the marker, and the module stays loaded without boot-loop protection. A stop during the load logs whether the module was already loaded.
 
 If the PPPoE session is not up for 60 s in a row within 10 minutes of the start (ISP outage, OLT down after a power cut), the script logs `no stable ... within 600s` and does not load until the next boot. Start it again by hand once the session is up.
 
@@ -134,10 +136,10 @@ ssh root@<gateway-ip> 'touch /data/pppoe-gro/disable'
 # or remove /data/on_boot.d/25-pppoe-gro.sh
 ```
 
-Reloading within 10 minutes of a load is refused because of `loading.marker`. After a manual `rmmod` (not after a crash) remove the marker first, then start the script again:
+Reloading within 10 minutes of a load does nothing while `pppoe-gro.service` is active, and is refused because of `loading.marker` without systemd. After a manual `rmmod` (not after a crash) stop the unit, which ends the 10 minutes and clears the marker, then start the script again. The `rm` is only needed without systemd:
 
 ```bash
-ssh root@<gateway-ip> 'rm /data/pppoe-gro/loading.marker; /data/on_boot.d/25-pppoe-gro.sh'
+ssh root@<gateway-ip> 'systemctl stop pppoe-gro 2>/dev/null; rm -f /data/pppoe-gro/loading.marker; /data/on_boot.d/25-pppoe-gro.sh'
 ```
 
 ## After a firmware update
