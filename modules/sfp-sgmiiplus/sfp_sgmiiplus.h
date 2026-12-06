@@ -2,8 +2,16 @@
  * Default mode leaves SFP recovery to the stock driver. hold=1 keeps SGMII+
  * across SFP events; only one module may own the shared QCA SFP callback.
  * Private offsets and lock paths are checked against UniFi OS 6.0.17.
+ *
+ * Board wrappers may define SGMII_BOARD, SSDK_MIN_PORT/SSDK_MAX_PORT,
+ * SGMII_SET_MUX and DT_SFP_NODE/DT_MACHINE_COMPAT (used by the UDR7 port).
+ * On UniFi OS UDR7 6.1.7 the same private offsets
+ * (cfg mutex +0x990, sync work +0x9b0, MIB work +0x2a0, link/speed/duplex
+ * caches +0x650/+0x690/+0x6d0) and phy_device/phy_driver offsets were read
+ * from the device's own qca-ssdk.ko and qca-nss-dp.ko.
  */
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/kernel.h>
 #include <linux/kallsyms.h>
 #include <linux/delay.h>
@@ -17,7 +25,10 @@
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Ozark Connect");
-MODULE_DESCRIPTION("Force UCG-Fiber / UXG-Fiber " SGMII_IFACE " to SGMII+ 2.5G");
+#ifndef SGMII_BOARD
+#define SGMII_BOARD "UCG-Fiber / UXG-Fiber"
+#endif
+MODULE_DESCRIPTION("Force " SGMII_BOARD " " SGMII_IFACE " to SGMII+ 2.5G");
 #define SGMIIPLUS_VERSION "5"
 MODULE_VERSION(SGMIIPLUS_VERSION);
 
@@ -71,6 +82,18 @@ typedef int (*port_speed_fn)(unsigned int dev_id, unsigned int port_id, unsigned
 typedef void (*mib_pause_fn)(unsigned long priv);
 typedef int (*mib_resume_fn)(unsigned long priv);
 typedef int (*port_reset_fn)(unsigned int dev_id, unsigned int port_id);
+#ifdef SGMII_SET_MUX
+/* Stock _adpt_hppe_port_interface_mode_apply calls this right after the
+ * uniphy mode set with the three global uniphy mac modes. On the UDR7 SSDK
+ * it picks the MAC block from the uniphy mode: 0x14 -> GMAC, 0x0c (SGMII+)
+ * -> XGMAC unless port feature 4 is set, 0x0e -> XGMAC. Without it the port
+ * stays on the GMAC used for 1G and transmits nothing at 2.5G. */
+typedef int (*mux_mac_type_set_fn)(unsigned int dev_id, unsigned int port_id,
+				   unsigned int mode0, unsigned int mode1, unsigned int mode2);
+typedef unsigned int (*mac_type_get_fn)(unsigned int dev_id, unsigned int port_id);
+static mux_mac_type_set_fn mux_mac_type_set;
+static mac_type_get_fn mac_type_get;
+#endif
 
 static uniphy_mode_set_fn uniphy_mode_set;
 static port_iface_mode_set_fn port_iface_mode_set;
@@ -102,8 +125,10 @@ static void *mib_work_task;	/* qca_phy_mib_work_task, to check the work at priv+
 static void *sync_work_task;	/* qca_mac_sw_sync_work_task, to check the work at priv+0x9b0 */
 
 #define SSDK_UNIPHY_SGMIIPLUS 0x0c
+#ifndef SSDK_MIN_PORT
 #define SSDK_MIN_PORT 5
 #define SSDK_MAX_PORT 6		/* eth5 = port 6 also uses the "QCA SFP" driver */
+#endif
 #define DEV_ID 0
 #define PORT_MODE_SGMIIPLUS 6
 #define PORT_MODE_SGMII_BASET 4		/* stock 1G, autoneg off (SFP auto-detect) */
@@ -429,12 +454,66 @@ static void port_up_2500(void)
 	bridge_txmac_set(DEV_ID, SSDK_PORT_ID, 1);
 }
 
+#ifdef SGMII_SET_MUX
+static int apply_port_mux(const char *what)
+{
+	unsigned int before = mac_type_get(DEV_ID, SSDK_PORT_ID);
+	int ret = mux_mac_type_set(DEV_ID, SSDK_PORT_ID,
+				   dt_global_get_mac_mode(DEV_ID, 0),
+				   dt_global_get_mac_mode(DEV_ID, 1),
+				   dt_global_get_mac_mode(DEV_ID, 2));
+
+	pr_info(SGMII_LOG_PREFIX ": %s: port %d mac type %u -> %u (ret %d)\n", what,
+		SSDK_PORT_ID, before, mac_type_get(DEV_ID, SSDK_PORT_ID), ret);
+	return ret;
+}
+#endif
+
+#ifdef DT_SFP_NODE
+/*
+ * Refuse to touch anything unless the device tree says the target SSDK port
+ * is the SFP cage. Other IPQ5332 boards share the kernel release and the
+ * port bitmap, so vermagic alone does not stop a wrong-board load.
+ */
+static int dt_topology_check(void)
+{
+	struct device_node *np;
+	const char *media = NULL;
+	u32 port_id = 0;
+	int ret = -ENODEV;
+
+	if (!of_machine_is_compatible(DT_MACHINE_COMPAT)) {
+		pr_err(SGMII_LOG_PREFIX ": machine is not %s, not loading\n", DT_MACHINE_COMPAT);
+		return -ENODEV;
+	}
+	np = of_find_node_by_path(DT_SFP_NODE);
+	if (!np) {
+		pr_err(SGMII_LOG_PREFIX ": %s not in device tree, not loading\n", DT_SFP_NODE);
+		return -ENODEV;
+	}
+	if (!of_property_read_u32(np, "port_id", &port_id) &&
+	    !of_property_read_string(np, "media-type", &media) &&
+	    port_id == SSDK_PORT_ID && media && !strcmp(media, "sfp"))
+		ret = 0;
+	else
+		pr_err(SGMII_LOG_PREFIX ": DT port is id %u media %s, expected id %d sfp; not loading\n",
+		       port_id, media ? media : "(none)", SSDK_PORT_ID);
+	of_node_put(np);
+	return ret;
+}
+#endif
+
 static int __init force_sgmiiplus_init(void)
 {
 	int ret;
 	unsigned int bmp;
 
 	layout_checks();
+#ifdef DT_SFP_NODE
+	ret = dt_topology_check();
+	if (ret)
+		return ret;
+#endif
 
 	uniphy_mode_set = (uniphy_mode_set_fn)kallsyms_lookup_name(
 		"adpt_hppe_uniphy_mode_set");
@@ -505,7 +584,14 @@ static int __init force_sgmiiplus_init(void)
 	    !txmac_status_set || !rxmac_status_set || !bridge_txmac_set ||
 	    !gcc_uniphy_clock_status_set || !gcc_port_speed_clock_set ||
 	    !mac_speed_set || !mac_duplex_set || !mib_work_pause ||
-	    !mib_work_resume || !priv_addr || !uniphy_port_adapter_reset) {
+	    !mib_work_resume || !priv_addr || !uniphy_port_adapter_reset
+#ifdef SGMII_SET_MUX
+	    || !(mux_mac_type_set = (mux_mac_type_set_fn)kallsyms_lookup_name(
+			"adpt_hppe_port_mux_mac_type_set"))
+	    || !(mac_type_get = (mac_type_get_fn)kallsyms_lookup_name(
+			"qca_hppe_port_mac_type_get"))
+#endif
+	    ) {
 		pr_err(SGMII_LOG_PREFIX ": kallsyms lookup failed\n");
 		uniphy_mode_set = NULL;
 		uniphy_io6_get = NULL;
@@ -608,6 +694,11 @@ static int __init force_sgmiiplus_init(void)
 
 	port_iface_mode_set(DEV_ID, SSDK_PORT_ID, PORT_MODE_SGMIIPLUS);
 	dt_global_set_mac_mode(DEV_ID, UNIPHY_INDEX, SSDK_UNIPHY_SGMIIPLUS);
+#ifdef SGMII_SET_MUX
+	/* Port is down and cfg_mutex is held, as in the stock mode apply. */
+	if (apply_port_mux("sgmii+"))
+		pr_warn(SGMII_LOG_PREFIX ": mux set reported an error, continuing\n");
+#endif
 
 	/*
 	 * Bring the port up the way the loop's link-up branch does, for 2500
@@ -721,6 +812,9 @@ static void __exit force_sgmiiplus_exit(void)
 		ret = uniphy_mode_set(DEV_ID, UNIPHY_INDEX, orig_mac_mode);
 		port_iface_mode_set(DEV_ID, SSDK_PORT_ID, orig_port_mode);
 		dt_global_set_mac_mode(DEV_ID, UNIPHY_INDEX, orig_mac_mode);
+#ifdef SGMII_SET_MUX
+		apply_port_mux("revert");
+#endif
 	} else {
 		pr_warn(SGMII_LOG_PREFIX ": target mode changed or unreadable; preserving current hardware settings on exit\n");
 	}
