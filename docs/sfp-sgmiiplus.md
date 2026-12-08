@@ -520,8 +520,10 @@ Hardware acceptance of the new mode split is pending: boot and SFP-event recover
 on both ports, default mode alongside one hold port, planned-reboot rollback and
 24-hour operation. The earlier v5.1 results and historical OS tables are not a
 substitute for these checks. The transient unit, the takeover of a loaded hold module
-and the budget file are covered by the host tests below; on hardware they are
-still untested (boot, `systemctl restart udm-boot`, a failing on_boot.d script). Build hashes and test results must come from the
+and the budget file are covered by the host tests below. On one UCG-Fiber
+(UniFi OS 6.1.7, hold on eth6, local copy with a shorter carrier wait) the unit survived a reboot with a failing on_boot.d
+script; default mode, eth5 and `systemctl restart udm-boot` are untested on hardware.
+Build hashes and test results must come from the
 final artifacts; none are claimed here in advance.
 
 Host regression tests require Python 3, a C compiler, a POSIX shell and Git with
