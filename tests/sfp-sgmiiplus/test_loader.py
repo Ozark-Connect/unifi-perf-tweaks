@@ -35,7 +35,8 @@ if name == 'flock':
         event('locked')
     except BlockingIOError: sys.exit(1)
 elif name == 'sleep':
-    s['now'] += int(sys.argv[1]); s['sleeps'] += 1
+    s['frac'] = s.get('frac', 0) + float(sys.argv[1]); whole = int(s['frac'] + 1e-9)
+    s['frac'] -= whole; s['now'] += whole; s['sleeps'] += 1
     save(); (root / 'uptime').write_text(str(s['now']) + '.00 0.00\n')
     if s['scenario'] == 'clock_lost_in_hold' and s['now'] >= 120 and (root / 'clock').exists():
         (root / 'clock').unlink()
@@ -112,6 +113,9 @@ def hup(*_):
     if drop:
         (root / 'ppp_ipv4').unlink(missing_ok=True)
         (root / 'pppoe').write_text('Id Address Device\n')
+    if sys.argv[2] == 'redial':
+        port = (root / 'pppoe').read_text().split()[-1]
+        (root / 'pppoe').write_text('Id Address Device\n00000002 aa:bb:cc:dd:ee:ff ' + port + '\n')
 signal.signal(signal.SIGHUP, hup)
 (root / 'pppd.ready').write_text(str(os.getpid()))
 while True: time.sleep(0.05)
@@ -138,7 +142,8 @@ class World:
         if pppd is not None:
             # A PPPoE session on a VLAN of the port, run by a real process that records SIGHUP.
             # pppd = 'drop' (session ends on SIGHUP), 'keep' (session stays up) or
-            # 'swap' (session stays up, the SFP in the cage changes during the hangup)
+            # 'swap' (session stays up, the SFP in the cage changes during the hangup),
+            # 'redial' (the session ends and persist lists a new one at once, IPv4 kept)
             (self.root / 'peers' / 'ppp0').write_text('plugin rp-pppoe.so ' + port + '.7\npersist\n')
             (self.root / 'pppoe').write_text('Id Address Device\n00000001 aa:bb:cc:dd:ee:ff ' + port + '.7\n')
             (self.root / 'ppp_ipv4').touch()
@@ -380,6 +385,14 @@ class LoaderTests(unittest.TestCase):
         self.assertIn('locked', events)
         self.assertIn('PPPoE session ended after', w.log())
         for args in w.state()['insmod_args']: self.assertEqual(args, [w.module + '.ko'])
+    def test_pppd_hup_redial_counts_as_ended(self):
+        # Real pppd with persist redials at once: waiting for "no session" never ends
+        w = self.world(flag='none', pppd='redial')
+        self.assertEqual(w.finish(w.start()), 0)
+        self.assertEqual(self.events(w).count('sighup'), 1)
+        self.assertIn('PPPoE session ended after', w.log())
+        self.assertNotIn('still up', w.log())
+        self.assertEqual(w.state()['loads'], 1)
     def test_pppd_hup_once_per_run_across_clock_retries(self):
         w = self.world(flag='none', scenario='clock_retries', pppd='keep')
         self.assertEqual(w.finish(w.start()), 0)
