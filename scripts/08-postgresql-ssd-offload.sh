@@ -468,17 +468,19 @@ if [ -n "$OLD_GEN" ]; then
     OLD_STAMP="$STATE_DIR/$OLD_CLUSTER.emmc-synced"
     read_state_file "$OLD_MARKER" || fail "Invalid SSD authority marker $OLD_MARKER. Manual recovery required. No services changed."
     OLD_SSD_DIR=$STATE_SOURCE
-    if ! read_state_file "$OLD_STAMP" || [ "$STATE_SOURCE" != "$OLD_SSD_DIR" ]; then
+    if read_state_file "$OLD_STAMP" && [ "$STATE_SOURCE" = "$OLD_SSD_DIR" ]; then
+        HANDOVER=true
+        log "UniFi OS moved the apps cluster from PostgreSQL $OLD_GEN to $PG_GEN. The eMMC copy was synced from the SSD at shutdown ($STATE_TIME), so $PG_CLUSTER was built from current data."
+    elif [ -d "$OLD_SSD_DIR" ] && [ ! -L "$OLD_SSD_DIR" ] && [ -z "$(ls -A -- "$OLD_SSD_DIR")" ]; then
         # An upgrade that ran while the old cluster was bound (a package
-        # install, not a boot) read the SSD copy and then deleted it through
-        # the bind. Then $PG_CLUSTER is current; never restore over it.
-        if [ ! -f "$OLD_SSD_DIR/global/pg_control" ]; then
-            fail "UniFi OS moved the apps cluster from PostgreSQL $OLD_GEN to $PG_GEN, and the SSD copy at $OLD_SSD_DIR has no global/pg_control. The upgrade most likely ran while that copy was bound and read current data. No services changed. Verify Network shows current data, then follow docs/postgresql-ssd-offload.md, PostgreSQL generation change."
-        fi
+        # install, not a boot) read the SSD copy, then emptied it through the
+        # bind when it deleted the old data. $PG_CLUSTER was built from
+        # current data. Damage to the SSD would leave files, not an empty dir.
+        HANDOVER=true
+        log "UniFi OS moved the apps cluster from PostgreSQL $OLD_GEN to $PG_GEN while the SSD copy was bound: the upgrade emptied $OLD_SSD_DIR after reading it, so $PG_CLUSTER was built from current data."
+    else
         fail "UniFi OS moved the apps cluster from PostgreSQL $OLD_GEN to $PG_GEN, but the eMMC copy was not synced from the SSD at the last shutdown. $PG_CLUSTER may hold data from before the SSD offload. The current $OLD_CLUSTER data is kept on the SSD at $OLD_SSD_DIR, with its marker. No services changed. See docs/postgresql-ssd-offload.md, PostgreSQL generation change."
     fi
-    HANDOVER=true
-    log "UniFi OS moved the apps cluster from PostgreSQL $OLD_GEN to $PG_GEN. The eMMC copy was synced from the SSD at shutdown ($STATE_TIME), so $PG_CLUSTER was built from current data."
 fi
 
 # ─── Already offloaded ───
@@ -607,7 +609,12 @@ if [ "$HANDOVER" = true ]; then
     fi
     RETIRED_DIR="$STATE_DIR/superseded-$OLD_CLUSTER-$STAMP_TS"
     mkdir -p "$RETIRED_DIR" || fail "Cannot create $RETIRED_DIR. No services changed."
-    mv -- "$OLD_MARKER" "$OLD_STAMP" "$RETIRED_DIR"/ || fail "Cannot retire the $OLD_CLUSTER marker and stamp. No services changed."
+    # The marker goes first: without it, a rerun treats this as a plain first
+    # migration, and a leftover old stamp is harmless.
+    mv -- "$OLD_MARKER" "$RETIRED_DIR"/ || fail "Cannot retire the $OLD_CLUSTER marker. No services changed."
+    if [ -e "$OLD_STAMP" ] || [ -L "$OLD_STAMP" ]; then
+        mv -- "$OLD_STAMP" "$RETIRED_DIR"/ || fail "Cannot retire the $OLD_CLUSTER stamp. No services changed."
+    fi
     sync -f "$STATE_DIR" || fail "Cannot persist the retired $OLD_CLUSTER marker. No services changed."
     log "Retired the $OLD_CLUSTER authority marker to $RETIRED_DIR. Offloading $PG_CLUSTER."
 fi

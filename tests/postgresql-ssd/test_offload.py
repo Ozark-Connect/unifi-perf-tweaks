@@ -349,7 +349,7 @@ class OffloadTests(unittest.TestCase):
         self.assertFalse((g.state_dir() / '18-apps.ssd-active').exists())
         self.assertFalse(g.mounted(g.pgdata('18')))
 
-    def test_upgrade_while_bound_is_reported_as_current(self):
+    def test_upgrade_while_bound_hands_over_by_itself(self):
         g = Gateway(self)
         self.first_offload(g)
         (g.pgdata('14') / 'base.dat').write_text('v2\n')
@@ -363,11 +363,21 @@ class OffloadTests(unittest.TestCase):
         shutil.rmtree(g.cluster_dir('14'))
         g.firmware('18', data='v2')
         g.boot('18')
-        before = g.state()['units']
+        r = g.offload()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('while the SSD copy was bound', r.stdout)
+        self.assertTrue(g.mounted(g.pgdata('18')))
+        self.assertEqual((g.ssd / 'postgresql-18-apps' / 'base.dat').read_text(), 'v2\n')
+        self.assertFalse((g.state_dir() / '14-apps.ssd-active').exists())
+        self.assertTrue((g.state_dir() / '18-apps.ssd-active').exists())
+
+    def test_partly_damaged_old_copy_without_a_stamp_changes_nothing(self):
+        g = Gateway(self)
+        self.upgraded_to_18(g, synced=False)
+        (g.ssd / 'postgresql-14-apps' / 'global' / 'pg_control').unlink()
         r = g.offload()
         self.assertEqual(r.returncode, 1)
-        self.assertIn('most likely ran while that copy was bound', r.stdout)
-        self.assertEqual(g.state()['units'], before)
+        self.assertIn('was not synced from the SSD', r.stdout)
         self.assertTrue((g.state_dir() / '14-apps.ssd-active').exists())
 
     def test_both_generations_defined_fails(self):
