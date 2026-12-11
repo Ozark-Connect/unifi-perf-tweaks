@@ -1,6 +1,9 @@
 # UniFi OS 6.1.11 Compatibility Verification
 
-**Result: compatible on UCG-Fiber.** Static check of its image, and read-only live checks on two production UCG-Fiber gateways, on 2026-12-11: one without SSD (10 + 15), one with SSD (08 + 09 + 15).
+**Result: compatible on UCG-Fiber and UCG-Max.** UCG-Fiber: static check of its image, and read-only live checks on two production UCG-Fiber gateways, on 2026-12-11: one without SSD (10 + 15), one with SSD (08 + 09 + 15). UCG-Max: static check of its own image, on 2026-12-11.
+
+- [UCG-Fiber](#ucg-fiber)
+- [UCG-Max](#ucg-max)
 
 ## UCG-Fiber
 
@@ -62,3 +65,26 @@ Read-only, on two production UCG-Fiber gateways. Both booted the build above at 
 Not a firmware change, but seen live on the gateway with SSD. The Network app (`unifi-native` 11.1.65, installed at runtime, not part of the image) makes `unifi.service` want both `postgresql@14-apps` and `postgresql@18-apps`, and adds `skip-if-unconfigured.conf` drop-ins that run each `postgresql-cluster@<gen>-apps` unit only when `/etc/default/postgresql/<gen>-apps` exists. Its comment says a later `unifi-core` moves the apps cluster to PostgreSQL 18. On 6.1.11 only `14-apps` exists, so the 18 units are skipped (`postgresql@18-apps` logs a failed `AssertPathExists`, which `Wants=` ignores) and 08 is unaffected. Script 08 supports only `14-apps`. On a firmware without `/etc/default/postgresql/14-apps` it exits without changes, or stops with an error when the SSD copy is authoritative, so it fails closed. The first firmware that ships `18-apps` needs a compat check of the 14 → 18 migration against the SSD copy.
 
 No new reference `.ko`: `qca-ssdk.ko` code is identical to `research/qca-ssdk-compare/qca-ssdk-6.0.15.ko`. Working files: `~/fw-6111-ucgf/` on the NAS.
+
+## UCG-Max
+
+| | |
+|---|---|
+| Build | `UCGMAX.ipq5322.v6.1.11.271b1ce.261209.1425` |
+| `.bin` md5 | `9b5e86ec84dd9774b893eb2d330fa13d` (834,882,783 bytes) |
+| Rootfs | zstd squashfs at offset `15784498`, 51,437 inodes |
+| Kernel | `5.4.213-ui-ipq5322` |
+| Baseline | UCG-Max 6.1.7 image. UCG-Fiber 6.1.11 image (same release) |
+
+| Tweak | Static (UCG-Max image) |
+|---|---|
+| 19 + 20 SGMII+ | N/A. The modules are built for `5.4.213-ui-ipq9574` and do not load on the `ipq5322` kernel |
+| 06 + 07 MongoDB | ✓ `mongod`, `mongodump`, `unifi-mongodb.service`, `/etc/default/unifi` identical to UCG-Max 6.1.7 and to UCG-Fiber 6.1.11 |
+| 08 + 09 PostgreSQL | ✓ `/etc/default/postgresql/14-apps` (14 / apps / `/data/postgresql/14/apps` / 5434), `pg-cluster-setup`, `usr/lib/postgresql/14/`, `usr/share/postgresql-common/`, `/etc/postgresql*`, the units and both `14-apps` drop-ins identical to UCG-Max 6.1.7 and to UCG-Fiber 6.1.11. No `18-apps` definition |
+| `mongodb-ssd-decommission.sh` | ✓ Its dependencies are covered by the 06 + 07 and 08 + 09 rows |
+| 10 journald | ✓ `journald.conf` and the `syslog-ng/` tree identical to UCG-Max 6.1.7 and to UCG-Fiber 6.1.11 |
+| 15 fan | ✓ `ufcd`, `uhwd`, `ufcd.service` and all 12 `statusdb` modules byte-identical to UCG-Fiber 6.1.11, where script 15 ran live on two gateways |
+
+Every package common to the UCG-Max and UCG-Fiber 6.1.11 images has the same version. Against UCG-Max 6.1.7, 36 packages changed version, the same maintenance set as on the UCG-Fiber (`unifi-core` 6.1.43, `ustd` rebuild). The unit set (412) and `/etc/cron.d` are identical to UCG-Max 6.1.7. `ubnt-device-info` still carries `model_short`.
+
+Working files: `~/fw-6111-ucgmax/` on the NAS.
