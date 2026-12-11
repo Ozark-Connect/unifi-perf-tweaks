@@ -1,0 +1,18 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  postgresql-ssd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run 08 and 09 against a temporary root
+        # Real bind and tmpfs mounts need root in a private mount namespace.
+        run: sudo unshare -m --propagation private python3 -I tests/postgresql-ssd/test_offload.py
