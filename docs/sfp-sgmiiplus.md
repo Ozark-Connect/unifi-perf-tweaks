@@ -6,6 +6,7 @@
 **Risk level:** Medium - kernel module, modifies SSDK internal state
 **Status:** Stable (hold mode: Testing, both ports)
 **Also known as:** HSGMII (Intel/Lantiq/MaxLinear terminology for the same 2.5G SerDes mode)
+**UDR7:** see [sfp-sgmiiplus-udr7.md](sfp-sgmiiplus-udr7.md) (Testing)
 
 ## Problem
 

@@ -12,7 +12,7 @@ import time
 import unittest
 
 REPO = Path(__file__).resolve().parents[2]
-SCRIPT_FILES = {'eth5': '19-sfp-sgmiiplus-eth5.sh', 'eth6': '20-sfp-sgmiiplus.sh'}
+SCRIPT_FILES = {'eth5': '19-sfp-sgmiiplus-eth5.sh', 'eth6': '20-sfp-sgmiiplus.sh', 'eth4': '20-sfp-sgmiiplus-udr7.sh'}
 BASELINE = '7775899311f8aab3f972f0857afba22cf2752a59'
 # main after the merge of the v5 loaders (hold mode)
 BASELINE_V5 = '016e39cda59f232bcb339f08a7f038657c07bc0d'
@@ -41,7 +41,7 @@ elif name == 'sleep':
     if s['scenario'] == 'clock_lost_in_hold' and s['now'] >= 120 and (root / 'clock').exists():
         (root / 'clock').unlink()
     if s['scenario'] == 'remove_flag_during_hold' and s['now'] >= 200:
-        for flag in ('hold', 'hold-eth5', 'hold-eth6'): (root / flag).unlink(missing_ok=True)
+        for flag in ('hold', 'hold-eth4', 'hold-eth5', 'hold-eth6'): (root / flag).unlink(missing_ok=True)
     if s['now'] >= s['end']:
         os.kill(os.getppid(), signal.SIGTERM)
     time.sleep(float(os.environ.get('LOADER_TEST_SLEEP', '0')))
@@ -61,6 +61,12 @@ elif name == 'insmod':
 elif name == 'rmmod':
     assert sys.argv[1] == os.environ['LOADER_TEST_MODULE']
     s['loaded'] = False; s['remove_times'].append(s['now']); save(); event('rmmod')
+elif name == 'ethtool' and sys.argv[1] == '-S':
+    # nss-dp driver statistics (UDR7 loader); no event, so event logs stay comparable
+    assert sys.argv[2] == os.environ['LOADER_TEST_PORT']
+    if s['scenario'] == 'tx_unreadable': sys.exit(1)
+    stuck = s['loaded'] and (s['scenario'] == 'tx_stuck' or (s['scenario'] == 'tx_stuck_later' and s['now'] - s['load_at'] >= 120))
+    print('NIC statistics:\n     tx_packets: 10\n     tx_dropped: ' + str(s['now'] * 7 if stuck else 0) + '\n     tx_frame: 10')
 elif name == 'ethtool':
     assert sys.argv[1] == '-m' and sys.argv[2] == os.environ['LOADER_TEST_PORT']
     event('ethtool')
@@ -123,12 +129,12 @@ while True: time.sleep(0.05)
 
 
 class World:
-    def __init__(self, scenario='normal', end=600, missing_clock=False, missing_flock=False, bad_lock=False, port='eth6', flag='port', module_api='new', source_text=None, carrier='1', pppd=None):
+    def __init__(self, scenario='normal', end=600, missing_clock=False, missing_flock=False, bad_lock=False, port='eth6', flag='port', module_api='new', source_text=None, carrier='1', pppd=None, board='a67a'):
         self.temp = tempfile.TemporaryDirectory(prefix='sgmiiplus-loader-')
         self.root = Path(self.temp.name)
         self.port = port
         uniphy = '2' if port == 'eth5' else '1'
-        self.module = 'force_uniphy' + uniphy + '_sgmiiplus'
+        self.module = 'force_uniphy' + uniphy + '_sgmiiplus' + ('_udr7' if port == 'eth4' else '')
         self.bin = self.root / 'bin'; self.bin.mkdir()
         stub = self.bin / 'stub'
         stub.write_text(STUB.replace('PYTHON', sys.executable, 1)); stub.chmod(0o755)
@@ -170,6 +176,7 @@ class World:
         elif flag == 'other': (self.root / ('hold-eth5' if port == 'eth6' else 'hold-eth6')).touch()
         else: assert flag == 'none'
         if not missing_clock: (self.root / 'clock').write_text('312500000\n')
+        (self.root / 'system.info').write_text('systemid=' + board + '\nboardrevision=10\n')
         net = self.root / 'net'; (net / 'statistics').mkdir(parents=True)
         (net / 'carrier').write_text(carrier + '\n'); (net / 'statistics/rx_packets').write_text('1\n')
         script = source_text if source_text is not None else Path(os.environ.get('LOADER_UNDER_TEST', REPO / 'scripts' / SCRIPT_FILES[port])).read_text()
@@ -187,6 +194,8 @@ class World:
             'PROC_DIR="/proc"': f'PROC_DIR="{self.root / "proc"}"',
             'HUP_STAMP_FILE="/run/${MODULE_NAME}.pppd-hup"': f'HUP_STAMP_FILE="{self.root / "hup-stamp"}"',
         }
+        if port == 'eth4':
+            replacements['BOARD_INFO="/proc/ubnthal/system.info"'] = f'BOARD_INFO="{self.root / "system.info"}"'
         for old, new in replacements.items():
             if source_text is None and old != '/proc/uptime': assert old in script, old
             script = script.replace(old, new)
@@ -218,6 +227,8 @@ class LoaderTests(unittest.TestCase):
 
     def world(self, **kw):
         w = World(port=self.PORT, **kw); self.addCleanup(w.close); return w
+    def reference(self, commit):
+        return subprocess.run(['git', 'show', commit + ':scripts/' + SCRIPT_FILES[self.PORT]], cwd=REPO, capture_output=True, text=True)
     def test_normal_success_and_hold(self):
         w = self.world(); w.finish(w.start())
         self.assertEqual(w.state()['loads'], 1)
@@ -338,7 +349,7 @@ class LoaderTests(unittest.TestCase):
         self.assert_default(w)
         self.assertEqual(w.state()['loads'], 1)
     def test_default_path_matches_original_main(self):
-        reference = subprocess.run(['git', 'show', BASELINE + ':scripts/' + SCRIPT_FILES[self.PORT]], cwd=REPO, capture_output=True, text=True)
+        reference = self.reference(BASELINE)
         if reference.returncode:
             self.fail('original main Git object is missing; fetch baseline ' + BASELINE + ' before running this compatibility test')
         cases = ({}, {'scenario': 'clock_retries'}, {'missing_clock': True}, {'carrier': '0'})
@@ -479,7 +490,7 @@ class LoaderTests(unittest.TestCase):
         self.assertEqual(w.state()['loads'], 3)
         self.assertEqual(w.log().count('pppd hangup skipped'), 1)
     def test_hold_without_pppoe_reads_the_sfp_as_often_as_before(self):
-        reference = subprocess.run(['git', 'show', BASELINE_V5 + ':scripts/' + SCRIPT_FILES[self.PORT]], cwd=REPO, capture_output=True, text=True)
+        reference = self.reference(BASELINE_V5)
         if reference.returncode: self.fail('main Git object ' + BASELINE_V5 + ' is missing')
         current = self.world(end=400); original = self.world(end=400, source_text=reference.stdout)
         current.finish(current.start()); original.finish(original.start())
@@ -538,6 +549,50 @@ class LoaderTests(unittest.TestCase):
 class Eth5LoaderTests(LoaderTests):
     PORT = 'eth5'
     OTHER = 'eth6'
+
+
+class Udr7LoaderTests(LoaderTests):
+    """UDR7 eth4: the eth6 loader plus a board check and a transmit-path check."""
+    PORT = 'eth4'
+    OTHER = 'eth6'
+
+    def reference(self, commit):
+        # No UDR7 loader on main: compare with main's eth6 loader moved to eth4,
+        # so every inherited case also proves the UDR7 additions change nothing
+        # on a healthy port.
+        r = subprocess.run(['git', 'show', commit + ':scripts/' + SCRIPT_FILES['eth6']], cwd=REPO, capture_output=True, text=True)
+        r.stdout = r.stdout.replace('eth6', 'eth4').replace('MODULE_NAME="force_uniphy1_sgmiiplus"', 'MODULE_NAME="force_uniphy1_sgmiiplus_udr7"')
+        return r
+
+    def test_other_board_never_loads(self):
+        for flag in ('none', 'port'):
+            with self.subTest(flag=flag):
+                w = self.world(board='a69a', flag=flag); self.assertEqual(w.finish(w.start()), 1)
+                self.assertEqual(w.state()['insmod_args'], [])
+                self.assertIn('not a UDR7', w.log())
+    def test_missing_board_info_never_loads(self):
+        w = self.world(flag='none'); (w.root / 'system.info').unlink()
+        self.assertEqual(w.finish(w.start()), 1)
+        self.assertEqual(w.state()['insmod_args'], [])
+    def test_stuck_transmit_path_is_retried_then_left_at_1g(self):
+        for flag in ('none', 'port'):
+            with self.subTest(flag=flag):
+                w = self.world(scenario='tx_stuck', flag=flag, end=2000); self.assertEqual(w.finish(w.start()), 1)
+                self.assertEqual(w.state()['loads'], 5)
+                self.assertEqual(len(w.state()['remove_times']), 5)
+                self.assertFalse(w.state()['loaded'])
+                self.assertEqual(w.log().count('no working 2.5G data path'), 5)
+                self.assertIn('left in stock SGMII 1G state', w.log())
+                self.assertNotIn('Verified:', w.log())
+    def test_unreadable_tx_counter_is_logged_not_fatal(self):
+        w = self.world(scenario='tx_unreadable', flag='none'); self.assertEqual(w.finish(w.start()), 0)
+        self.assertEqual(w.state()['loads'], 1)
+        self.assertTrue(w.state()['loaded'])
+        self.assertIn('transmit path not checked', w.log())
+    def test_hold_watcher_recovers_from_a_later_stuck_transmit_path(self):
+        w = self.world(scenario='tx_stuck_later', end=400); w.finish(w.start())
+        self.assertGreaterEqual(w.state()['loads'], 2)
+        self.assertIn('frames on transmit in 5s; removing', w.log())
 
 
 if __name__ == '__main__': unittest.main()
