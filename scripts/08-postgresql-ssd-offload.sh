@@ -56,7 +56,9 @@
 #   - When the firmware defines a newer generation than the one the marker
 #     names, the stamp decides: present, the upgrade read current data, so the
 #     old SSD copy is moved aside and the new cluster is offloaded; absent,
-#     this script changes nothing and logs an error for manual recovery.
+#     with an intact old SSD copy, this script first loads that copy's data
+#     into the new cluster. A damaged old copy changes nothing and logs an
+#     error for manual recovery.
 
 # ─── Configuration ───
 SUPPORTED_GENERATIONS="14 18"        # PostgreSQL generations of the apps cluster, oldest first
@@ -471,9 +473,12 @@ install_sync_unit() {
 
 # ─── PostgreSQL generation change ───
 # The firmware runs $PG_CLUSTER, but the marker names the older generation's
-# SSD copy. Continue only if the shutdown sync left a stamp for that copy: the
-# firmware then upgraded current data. Without it, the new cluster may hold the
-# eMMC data from before the offload; change nothing and keep the old SSD copy.
+# SSD copy. A stamp from the shutdown sync for that copy proves the firmware
+# upgraded current data. Without it, the new cluster may hold the eMMC data
+# from before the offload, and the old SSD copy decides what happens. That
+# copy can only be read once the SSD is mounted, which at boot can be later
+# than this script starts, so classify_generation_change runs after the wait
+# for the SSD mount.
 HANDOVER=false
 HEAL=false
 if [ -n "$OLD_GEN" ]; then
@@ -482,6 +487,14 @@ if [ -n "$OLD_GEN" ]; then
     OLD_STAMP="$STATE_DIR/$OLD_CLUSTER.emmc-synced"
     read_state_file "$OLD_MARKER" || fail "Invalid SSD authority marker $OLD_MARKER. Manual recovery required. No services changed."
     OLD_SSD_DIR=$STATE_SOURCE
+fi
+
+classify_generation_change() {
+    # Checked before anything is loaded or moved.
+    [ "$OLD_SSD_DIR" = "$SSD_MOUNT/postgresql-$OLD_CLUSTER" ] || fail "The $OLD_CLUSTER marker names '$OLD_SSD_DIR', expected $SSD_MOUNT/postgresql-$OLD_CLUSTER. No services changed."
+    if mountpoint -q "/data/postgresql/$OLD_GEN/apps/data"; then
+        fail "/data/postgresql/$OLD_GEN/apps/data is still mounted. No services changed."
+    fi
     if read_state_file "$OLD_STAMP" && [ "$STATE_SOURCE" = "$OLD_SSD_DIR" ]; then
         HANDOVER=true
         log "UniFi OS moved the apps cluster from PostgreSQL $OLD_GEN to $PG_GEN. The eMMC copy was synced from the SSD at shutdown ($STATE_TIME), so $PG_CLUSTER was built from current data."
@@ -502,7 +515,7 @@ if [ -n "$OLD_GEN" ]; then
     else
         fail "UniFi OS moved the apps cluster from PostgreSQL $OLD_GEN to $PG_GEN, but the eMMC copy was not synced from the SSD at the last shutdown, and the SSD copy at $OLD_SSD_DIR is not a PostgreSQL $OLD_GEN data directory. $PG_CLUSTER may hold data from before the SSD offload. No services changed. See docs/postgresql-ssd-offload.md, PostgreSQL generation change."
     fi
-fi
+}
 
 # ─── Already offloaded ───
 # Verify the bind and the marker, then exit before the database gate.
@@ -600,6 +613,8 @@ while ! detect_ssd_mount; do
     if [ "$waited" -ge "$MAX_WAIT" ]; then
         if [ "$SSD_AUTHORITATIVE" = true ]; then
             log "WARNING: SSD unavailable after ${MAX_WAIT}s. Leaving Network on potentially stale eMMC data; newer SSD settings/history are unavailable. SSD authority retained: when SSD returns, rebinding will hide writes made on eMMC during fallback. This is availability fallback, not lossless recovery."
+        elif [ -n "$OLD_GEN" ]; then
+            log "WARNING: SSD unavailable after ${MAX_WAIT}s. UniFi OS moved the apps cluster from PostgreSQL $OLD_GEN to $PG_GEN, and the $OLD_CLUSTER SSD copy cannot be read. $PG_CLUSTER stays on eMMC and may hold data from before the SSD offload. The $OLD_CLUSTER marker is kept; the next run retries."
         else
             log "WARNING: No SSD mount found after ${MAX_WAIT}s. Initial migration skipped; PostgreSQL remains on eMMC."
         fi
@@ -611,6 +626,9 @@ done
 
 SSD_PG_DIR="$SSD_MOUNT/postgresql-$PG_CLUSTER"
 log "SSD mount: $SSD_MOUNT"
+if [ -n "$OLD_GEN" ]; then
+    classify_generation_change
+fi
 
 # ─── Heal the new cluster from the old SSD copy ───
 # Reached only when the firmware built $PG_CLUSTER from an eMMC copy that was
@@ -703,7 +721,7 @@ heal_new_cluster() {
     HEAL_DIR="$SSD_MOUNT/unifi-pg-heal-$(date +%Y%m%d%H%M%S)-$$"
     mkdir -m 0700 "$HEAL_DIR" && chown postgres:postgres "$HEAL_DIR" || return 1
     NEW_BIN="/usr/lib/postgresql/$PG_GEN/bin"
-    [ -x "$NEW_BIN/pg_dump" ] && [ -x "$NEW_BIN/pg_restore" ] || { log "PostgreSQL $PG_GEN client binaries not found."; return 1; }
+    [ -x "$NEW_BIN/pg_dump" ] && [ -x "$NEW_BIN/pg_restore" ] && [ -x "$NEW_BIN/psql" ] || { log "PostgreSQL $PG_GEN client binaries not found."; return 1; }
     if ! dump_old_copy; then
         [ -n "$HEAL_SERVER" ] || rm -rf -- "$HEAL_DIR/pgdata-$OLD_GEN" "$HEAL_DIR/run" "$HEAL_DIR/unifi-network.dump"
         log "Falling back to the newest 09 backup."
@@ -712,6 +730,30 @@ heal_new_cluster() {
     log "Loading $HEAL_SOURCE into $PG_CLUSTER."
     runuser -u postgres -- timeout --kill-after=10s 1800s "$NEW_BIN/pg_dump" -w -h "$PG_SOCKET_DIR" -p "$CLUSTER_PORT" -Fc \
         -f "$HEAL_DIR/pre-heal-$PG_CLUSTER.dump" "$NETWORK_DB" || { log "Cannot dump $PG_CLUSTER before the load."; return 1; }
+    # The load runs as SQL through psql, not through pg_restore against the
+    # server: pg_restore --clean drops only the objects the dump names. A table
+    # or schema that $PG_CLUSTER gained since the firmware built it (a Network
+    # migration) would stay behind, or make DROP SCHEMA fail. So the load first
+    # drops every application schema, in the same transaction. Objects in
+    # "public" are replaced only as far as the dump names them; a real
+    # unifi-network keeps its tables in its own schemas.
+    # The SQL is written out in full first: a truncated stream piped into
+    # psql --single-transaction would be committed.
+    cat > "$HEAL_DIR/drop-schemas.sql" <<'SQL_EOF' || return 1
+DO $heal$
+DECLARE s record;
+BEGIN
+    FOR s IN SELECT nspname FROM pg_catalog.pg_namespace
+             WHERE nspname !~ '^pg_' AND nspname NOT IN ('information_schema', 'public')
+    LOOP
+        EXECUTE pg_catalog.format('DROP SCHEMA %I CASCADE', s.nspname);
+    END LOOP;
+END
+$heal$;
+SQL_EOF
+    chown postgres:postgres "$HEAL_DIR/drop-schemas.sql" || return 1
+    runuser -u postgres -- timeout --kill-after=10s 1800s "$NEW_BIN/pg_restore" --clean --if-exists \
+        -f "$HEAL_DIR/load.sql" "$HEAL_DIR/unifi-network.dump" || { log "Cannot convert the dump to SQL."; return 1; }
     # Network and every other active dependent of the cluster stop for the load.
     # The same filter as the offload below: stopping postgresql.service would
     # stop every cluster, this one included (the load needs it running).
@@ -727,9 +769,10 @@ heal_new_cluster() {
         systemctl stop "$u" || return 1
     done
     # One transaction: a failed load leaves $PG_CLUSTER as it was.
-    runuser -u postgres -- timeout --kill-after=10s 1800s "$NEW_BIN/pg_restore" -w -h "$PG_SOCKET_DIR" -p "$CLUSTER_PORT" \
-        --exit-on-error --single-transaction --clean --if-exists -d "$NETWORK_DB" "$HEAL_DIR/unifi-network.dump" \
-        || { log "pg_restore into $PG_CLUSTER failed; $PG_CLUSTER is unchanged."; return 1; }
+    runuser -u postgres -- timeout --kill-after=10s 1800s "$NEW_BIN/psql" -X -w -q -v ON_ERROR_STOP=1 --single-transaction \
+        -h "$PG_SOCKET_DIR" -p "$CLUSTER_PORT" -d "$NETWORK_DB" -f "$HEAL_DIR/drop-schemas.sql" -f "$HEAL_DIR/load.sql" >/dev/null \
+        || { log "The load into $PG_CLUSTER failed; $PG_CLUSTER is unchanged."; return 1; }
+    rm -f -- "$HEAL_DIR/load.sql"
     # $PG_CLUSTER now holds the current data. Record it as the stamp would, so
     # a rerun after a later failure hands over without loading the old copy
     # again over newer writes.
@@ -748,10 +791,6 @@ fi
 # current data. Move it aside, never delete it, then retire its marker and
 # stamp. Interrupted halfway, the next run repeats the remaining steps.
 if [ "$HANDOVER" = true ]; then
-    [ "$OLD_SSD_DIR" = "$SSD_MOUNT/postgresql-$OLD_CLUSTER" ] || fail "The $OLD_CLUSTER marker names '$OLD_SSD_DIR', expected $SSD_MOUNT/postgresql-$OLD_CLUSTER. No services changed."
-    if mountpoint -q "/data/postgresql/$OLD_GEN/apps/data"; then
-        fail "/data/postgresql/$OLD_GEN/apps/data is still mounted. No services changed."
-    fi
     STAMP_TS="$(date +%Y%m%d%H%M%S)-$$"
     if [ -e "$OLD_SSD_DIR" ] || [ -L "$OLD_SSD_DIR" ]; then
         SUPERSEDED_DIR="$OLD_SSD_DIR.superseded-$STAMP_TS"

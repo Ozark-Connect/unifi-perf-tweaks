@@ -100,7 +100,7 @@ if name == 'logger':
     sys.exit(0)
 if name == 'findmnt':
     sys.exit(1)
-if name in ('pg_ctl', 'pg_dump', 'pg_restore', 'postgres'):
+if name in ('pg_ctl', 'pg_dump', 'pg_restore', 'postgres', 'psql'):
     def opt(flag):
         return args[args.index(flag) + 1] if flag in args else None
     if name == 'pg_ctl':
@@ -119,14 +119,25 @@ if name in ('pg_ctl', 'pg_dump', 'pg_restore', 'postgres'):
             content = (pgdata('postgresql@%s-apps.service' % s['gen']) / 'base.dat').read_text()
         Path(opt('-f')).write_text(content); sys.exit(0)
     if name == 'pg_restore':
-        if s.get('fail_restore'): sys.exit(1)
+        # 08 converts the dump to SQL; the load itself runs through psql.
+        Path(opt('-f')).write_text(Path(args[-1]).read_text()); sys.exit(0)
+    if name == 'psql':
+        files = [args[i + 1] for i, a in enumerate(args) if a == '-f']
+        if s.get('fail_restore'): sys.exit(3)
         if s['units'].get('postgresql@%s-apps.service' % s['gen']) != 'active':
-            sys.exit(1)                     # no server on the cluster socket
+            sys.exit(2)                     # no server on the cluster socket
+        if '--single-transaction' not in args or 'DROP SCHEMA' not in Path(files[0]).read_text():
+            sys.exit(3)
         event('restore while unifi ' + s['units'].get('unifi.service', 'inactive'))
-        (pgdata('postgresql@%s-apps.service' % s['gen']) / 'base.dat').write_text(Path(args[-1]).read_text())
+        (pgdata('postgresql@%s-apps.service' % s['gen']) / 'base.dat').write_text(Path(files[-1]).read_text())
         sys.exit(0)
     sys.exit(0)
 if name == 'sleep':
+    # A parked SSD mounts during 08's wait, as an SSD that comes up late at boot.
+    if s.get('ssd_parked'):
+        import subprocess
+        subprocess.run(['mount', '--move', s.pop('ssd_parked'), str(root / 'volume1')], check=True)
+        save()
     sys.exit(0)
 if name in ('chown', 'stat'):
     # The test host has no postgres user: map it to root, both ways.
@@ -173,7 +184,7 @@ class Gateway:
                 pgbin.symlink_to(f'/usr/lib/postgresql/{gen}/bin')
                 continue
             pgbin.mkdir(parents=True)
-            for name in ('pg_ctl', 'pg_dump', 'pg_restore', 'postgres'):
+            for name in ('pg_ctl', 'pg_dump', 'pg_restore', 'postgres', 'psql'):
                 (pgbin / name).write_text(STUB)
                 (pgbin / name).chmod(0o755)
         self.scripts = self.root / 'scripts'
@@ -485,6 +496,47 @@ class OffloadTests(unittest.TestCase):
         self.assertIn('is not a PostgreSQL 14 data directory', r.stdout)
         self.assertEqual(g.state()['units'], before)
         self.assertTrue((g.state_dir() / '14-apps.ssd-active').exists())
+
+    def park_ssd(self, g):
+        parked = g.root / 'parked'
+        parked.mkdir()
+        subprocess.run(['mount', '--move', str(g.ssd), str(parked)], check=True)
+        return parked
+
+    def test_heal_waits_for_an_ssd_that_mounts_late(self):
+        g = Gateway(self)
+        self.upgraded_to_18(g, synced=False)
+        g.update(ssd_parked=str(self.park_ssd(g)))      # not mounted when 08 starts
+        r = g.offload()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('Loaded the PostgreSQL 14 SSD copy into 18-apps', r.stdout)
+        self.assertEqual((g.ssd / 'postgresql-18-apps' / 'base.dat').read_text(), 'v2\n')
+
+    def test_generation_change_without_the_ssd_keeps_the_marker_and_changes_nothing(self):
+        g = Gateway(self)
+        self.upgraded_to_18(g, synced=False)
+        self.park_ssd(g)                                # never mounts
+        before = g.state()['units']
+        r = g.offload()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('the 14-apps SSD copy cannot be read', r.stdout)
+        self.assertNotIn('is not a PostgreSQL 14 data directory', r.stdout)
+        self.assertEqual(g.state()['units'], before)
+        self.assertTrue((g.state_dir() / '14-apps.ssd-active').exists())
+
+    def test_heal_checks_the_marker_path_before_it_loads(self):
+        g = Gateway(self)
+        self.upgraded_to_18(g, synced=False)
+        marker = g.state_dir() / '14-apps.ssd-active'
+        elsewhere = g.root / 'elsewhere'
+        shutil.copytree(g.ssd / 'postgresql-14-apps', elsewhere)
+        marker.write_text(f'2026-12-01T00:00:00Z {elsewhere}\n')
+        r = g.offload()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('marker names', r.stdout)
+        self.assertNotIn('restore while', (g.root / 'events').read_text() if (g.root / 'events').exists() else '')
+        self.assertEqual((g.pgdata('18') / 'base.dat').read_text(), 'v1\n')
+
     def test_upgrade_while_bound_hands_over_by_itself(self):
         g = Gateway(self)
         self.first_offload(g)
@@ -627,6 +679,11 @@ class RealPostgresTests(unittest.TestCase):
         self.start('18', new, sock, 5434, work / 'fixture18.log')
         self.addCleanup(lambda: self.pg('18', 'pg_ctl', '-D', str(new), '-m', 'immediate', '-w', 'stop'))
         self.populate('18', sock, 5434, 'stale')
+        # Network migrated 18-apps after the firmware built it: objects the 14 dump does not name.
+        self.pg('18', 'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-h', str(sock), '-p', '5434', '-d', 'unifi-network', '-c',
+                'SET ROLE unifi_network_admin; CREATE TABLE config.added_later (id int PRIMARY KEY);'
+                'CREATE SCHEMA later; CREATE TABLE later.t (id int REFERENCES config.added_later);'
+                "CREATE VIEW stats.v AS SELECT count(*) FROM stats.samples;")
 
         g.state_dir().mkdir(parents=True)
         (g.state_dir() / '14-apps.ssd-active').write_text(f'2026-12-01T00:00:00Z {old}\n')
@@ -641,8 +698,17 @@ class RealPostgresTests(unittest.TestCase):
         self.assertEqual(self.sql('18', sock, 5434, 'unifi-network',
                                   "SELECT DISTINCT pg_get_userbyid(relowner) FROM pg_class WHERE relnamespace = 'config'::regnamespace"),
                          'unifi_network_admin')
+        # Exactly the dump's schemas and tables: nothing that 18-apps gained is left behind.
+        self.assertEqual(self.sql('18', sock, 5434, 'unifi-network',
+                                  "SELECT string_agg(nspname, ',' ORDER BY nspname) FROM pg_namespace "
+                                  "WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'"), 'config,public,stats')
+        self.assertEqual(self.sql('18', sock, 5434, 'unifi-network',
+                                  "SELECT string_agg(c.oid::regclass::text, ',' ORDER BY 1) FROM pg_class c "
+                                  "WHERE relkind IN ('r', 'v') AND relnamespace IN ('config'::regnamespace, 'stats'::regnamespace)"),
+                         'config.settings,stats.samples')
         heal = list(g.ssd.glob('unifi-pg-heal-*'))[0]
         self.assertTrue((heal / 'pre-heal-18-apps.dump').stat().st_size > 0)
+        self.assertFalse((heal / 'load.sql').exists())
         self.assertFalse((heal / 'pgdata-14').exists())
         superseded = list(g.ssd.glob('postgresql-14-apps.superseded-*'))[0]
         self.assertEqual(self.tree_digest(superseded), before)     # the kept copy was never started
