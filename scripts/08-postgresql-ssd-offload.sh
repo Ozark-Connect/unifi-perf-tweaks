@@ -713,7 +713,10 @@ heal_new_cluster() {
     runuser -u postgres -- timeout --kill-after=10s 1800s "$NEW_BIN/pg_dump" -w -h "$PG_SOCKET_DIR" -p "$CLUSTER_PORT" -Fc \
         -f "$HEAL_DIR/pre-heal-$PG_CLUSTER.dump" "$NETWORK_DB" || { log "Cannot dump $PG_CLUSTER before the load."; return 1; }
     # Network and every other active dependent of the cluster stop for the load.
-    for u in $(systemctl list-dependencies --reverse --plain --no-legend "$PG_UNIT" | sed 's/^[[:space:]]*//' | grep '\.service$' | grep -vx "$PG_UNIT"); do
+    # The same filter as the offload below: stopping postgresql.service would
+    # stop every cluster, this one included (the load needs it running).
+    for u in $(systemctl list-dependencies --reverse --plain --no-legend "$PG_UNIT" | sed 's/^[[:space:]]*//' | grep '\.service$' \
+        | grep -v '^postgresql' | sort -u); do
         case "$(systemctl is-active "$u")" in
             active|activating|reloading) units="$units $u" ;;
         esac

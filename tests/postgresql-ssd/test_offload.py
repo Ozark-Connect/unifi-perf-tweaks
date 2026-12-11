@@ -59,11 +59,19 @@ if name == 'systemctl':
         units[unit] = 'active'; save(); sys.exit(0)
     if verb == 'stop':
         event('stop ' + unit)
+        if unit == 'postgresql.service':
+            # Debian: every postgresql@ cluster is PartOf=postgresql.service.
+            for u in [u for u in units if u.startswith('postgresql@')]:
+                (pgdata(u) / 'postmaster.pid').unlink(missing_ok=True)
+                units[u] = 'inactive'
         if unit.startswith('postgresql@'):
             (pgdata(unit) / 'postmaster.pid').unlink(missing_ok=True)
         units[unit] = 'inactive'; save(); sys.exit(0)
     if verb == 'list-dependencies':
-        print('unifi.service'); sys.exit(0)
+        # What a production UCG-Fiber on 6.1.11 returns for postgresql@14-apps.
+        gen = unit.split('@')[1].split('-')[0] if '@' in unit else '14'
+        print(f'postgresql@{gen}-apps.service\n  postgresql-cluster@{gen}-apps.service\n  postgresql.service\n  unifi.service')
+        sys.exit(0)
     if verb == 'daemon-reload':
         event('daemon-reload'); sys.exit(0)
     sys.exit(0)
@@ -106,10 +114,14 @@ if name in ('pg_ctl', 'pg_dump', 'pg_restore', 'postgres'):
         if opt('-p') == '5499':
             content = (Path(s['heal_server']) / 'base.dat').read_text()
         else:
+            if s['units'].get('postgresql@%s-apps.service' % s['gen']) != 'active':
+                sys.exit(1)
             content = (pgdata('postgresql@%s-apps.service' % s['gen']) / 'base.dat').read_text()
         Path(opt('-f')).write_text(content); sys.exit(0)
     if name == 'pg_restore':
         if s.get('fail_restore'): sys.exit(1)
+        if s['units'].get('postgresql@%s-apps.service' % s['gen']) != 'active':
+            sys.exit(1)                     # no server on the cluster socket
         event('restore while unifi ' + s['units'].get('unifi.service', 'inactive'))
         (pgdata('postgresql@%s-apps.service' % s['gen']) / 'base.dat').write_text(Path(args[-1]).read_text())
         sys.exit(0)
@@ -217,7 +229,9 @@ class Gateway:
     def boot(self, gen):
         """The firmware starts the cluster on the eMMC copy and Network on it, before udm-boot."""
         s = self.state()
-        s['units'] = {f'postgresql@{gen}-apps.service': 'active', 'unifi.service': 'active'}
+        # As on a production gateway: the meta unit and the setup oneshot are active too.
+        s['units'] = {f'postgresql@{gen}-apps.service': 'active', 'unifi.service': 'active',
+                      'postgresql.service': 'active', f'postgresql-cluster@{gen}-apps.service': 'active'}
         s['gen'] = gen
         self.save(s)
         (self.pgdata(gen) / 'postmaster.pid').write_text('1\n')
