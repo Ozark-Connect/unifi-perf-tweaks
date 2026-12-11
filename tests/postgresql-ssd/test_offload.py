@@ -25,7 +25,7 @@ REPO = Path(__file__).resolve().parents[2]
 OFFLOAD = REPO / 'scripts' / '08-postgresql-ssd-offload.sh'
 BACKUP = REPO / 'scripts' / '09-postgresql-ssd-backup.sh'
 PATH_PREFIXES = ('/data/', '/etc/default/postgresql', '/etc/systemd/system', '/etc/cron.d',
-                 '/run/', '/volume1', '/volume/')
+                 '/run/', '/volume1', '/volume/', '/usr/lib/postgresql')
 
 # One stub for every faked command; dispatches on its own name. State lives in <root>/state.json.
 STUB = r'''#!/usr/bin/env python3
@@ -68,6 +68,10 @@ if name == 'systemctl':
         event('daemon-reload'); sys.exit(0)
     sys.exit(0)
 if name == 'runuser':
+    cmd = args[args.index('--') + 1:]
+    if Path(cmd[0]).name != 'psql':
+        import subprocess
+        sys.exit(subprocess.run(cmd).returncode)
     query = args[-1]
     unit = 'postgresql@%s-apps.service' % s['gen']
     if s['units'].get(unit) != 'active': sys.exit(2)
@@ -85,6 +89,28 @@ if name == 'logger':
     sys.exit(0)
 if name == 'findmnt':
     sys.exit(1)
+if name in ('pg_ctl', 'pg_dump', 'pg_restore', 'postgres'):
+    def opt(flag):
+        return args[args.index(flag) + 1] if flag in args else None
+    if name == 'pg_ctl':
+        if args[-1] == 'start':
+            if s.get('fail_heal_start'): sys.exit(1)
+            s['heal_server'] = opt('-D'); event('heal-start ' + opt('-D'))
+        else:
+            s.pop('heal_server', None); event('heal-stop')
+        save(); sys.exit(0)
+    if name == 'pg_dump':
+        if opt('-p') == '5499':
+            content = (Path(s['heal_server']) / 'base.dat').read_text()
+        else:
+            content = (pgdata('postgresql@%s-apps.service' % s['gen']) / 'base.dat').read_text()
+        Path(opt('-f')).write_text(content); sys.exit(0)
+    if name == 'pg_restore':
+        if s.get('fail_restore'): sys.exit(1)
+        event('restore while unifi ' + s['units'].get('unifi.service', 'inactive'))
+        (pgdata('postgresql@%s-apps.service' % s['gen']) / 'base.dat').write_text(Path(args[-1]).read_text())
+        sys.exit(0)
+    sys.exit(0)
 if name == 'sleep':
     sys.exit(0)
 if name in ('chown', 'stat'):
@@ -123,6 +149,12 @@ class Gateway:
             p.chmod(0o755)
         for d in ('etc/default/postgresql', 'etc/systemd/system', 'etc/cron.d', 'run', 'data'):
             (self.root / d).mkdir(parents=True)
+        for gen in ('14', '18'):
+            pgbin = self.root / 'usr/lib/postgresql' / gen / 'bin'
+            pgbin.mkdir(parents=True)
+            for name in ('pg_ctl', 'pg_dump', 'pg_restore', 'postgres'):
+                (pgbin / name).write_text(STUB)
+                (pgbin / name).chmod(0o755)
         self.scripts = self.root / 'scripts'
         self.scripts.mkdir()
         for src in (OFFLOAD, BACKUP):
@@ -336,19 +368,100 @@ class OffloadTests(unittest.TestCase):
         self.assertIn('ExecStop=', g.unit_file().read_text())
         self.assertIn(' 18-apps ', g.unit_file().read_text())
 
-    def test_handover_without_a_stamp_changes_nothing(self):
+    def test_heal_without_a_stamp_loads_the_old_ssd_copy_into_18(self):
         g = Gateway(self)
         self.upgraded_to_18(g, synced=False)
+        self.assertEqual((g.pgdata('18') / 'base.dat').read_text(), 'v1\n')   # built from the stale eMMC copy
+        r = g.offload()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('Loaded the PostgreSQL 14 SSD copy into 18-apps', r.stdout)
+        self.assertEqual((g.ssd / 'postgresql-18-apps' / 'base.dat').read_text(), 'v2\n')
+        self.assertTrue(g.mounted(g.pgdata('18')))
+        heal = list(g.ssd.glob('unifi-pg-heal-*'))
+        self.assertEqual(len(heal), 1)
+        self.assertEqual((heal[0] / 'unifi-network.dump').read_text(), 'v2\n')
+        self.assertEqual((heal[0] / 'pre-heal-18-apps.dump').read_text(), 'v1\n')
+        self.assertFalse((heal[0] / 'pgdata-14').exists())
+        self.assertNotIn('heal_server', g.state())
+        superseded = list(g.ssd.glob('postgresql-14-apps.superseded-*'))
+        self.assertEqual((superseded[0] / 'base.dat').read_text(), 'v2\n')       # the kept copy was never started
+        self.assertFalse((superseded[0] / 'postmaster.opts').exists())
+        self.assertIn('restore while unifi inactive', (g.root / 'events').read_text())
+        self.assertFalse((g.state_dir() / '14-apps.ssd-active').exists())
+
+    def test_rerun_after_a_heal_does_not_load_the_old_copy_again(self):
+        g = Gateway(self)
+        self.upgraded_to_18(g, synced=False)
+        g.update(fail_pg_start=True)            # the offload after the heal fails and rolls back
+        r = g.offload()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual((g.pgdata('18') / 'base.dat').read_text(), 'v2\n')
+        g.update(fail_pg_start=False)
+        (g.pgdata('18') / 'base.dat').write_text('v3\n')   # Network writes to 18-apps
+        g.boot('18')
+        r = g.offload()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((g.root / 'events').read_text().count('restore while'), 1)
+        self.assertEqual((g.ssd / 'postgresql-18-apps' / 'base.dat').read_text(), 'v3\n')
+
+    def write_backup(self, g, content, where='ssd'):
+        stage = Path(tempfile.mkdtemp(dir=g.root))
+        (stage / 'unifi-network.dump').write_text(content)
+        (stage / 'apps-globals.sql').write_text('globals\n')
+        sums = subprocess.run(['sha256sum', 'unifi-network.dump', 'apps-globals.sql'], cwd=stage,
+                              capture_output=True, text=True, check=True).stdout
+        (stage / 'SHA256SUMS').write_text(sums)
+        (stage / 'completed-at').write_text('2026-12-11T07:30:00Z\n')
+        if where == 'ssd':
+            d = g.ssd / 'unifi-pg-backup'
+            d.mkdir(exist_ok=True)
+            subprocess.run(['tar', 'cf', str(d / 'unifi-pg.tar'), '-C', str(stage), '.'], check=True)
+        shutil.rmtree(stage)
+
+    def test_heal_falls_back_to_the_newest_backup_without_14_binaries(self):
+        g = Gateway(self)
+        self.upgraded_to_18(g, synced=False)
+        shutil.rmtree(g.root / 'usr/lib/postgresql/14')
+        self.write_backup(g, 'backup\n')
+        r = g.offload()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('the 09 backup completed at 2026-12-11T07:30:00Z', r.stdout)
+        self.assertEqual((g.ssd / 'postgresql-18-apps' / 'base.dat').read_text(), 'backup\n')
+
+    def test_heal_falls_back_when_the_temporary_server_fails(self):
+        g = Gateway(self)
+        self.upgraded_to_18(g, synced=False)
+        g.update(fail_heal_start=True)
+        self.write_backup(g, 'backup\n')
+        r = g.offload()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((g.ssd / 'postgresql-18-apps' / 'base.dat').read_text(), 'backup\n')
+        heal = list(g.ssd.glob('unifi-pg-heal-*'))
+        self.assertFalse((heal[0] / 'pgdata-14').exists())
+
+    def test_failed_heal_restarts_network_and_keeps_the_old_copy(self):
+        g = Gateway(self)
+        self.upgraded_to_18(g, synced=False)
+        g.update(fail_restore=True)
+        r = g.offload()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('Could not load the current data into 18-apps', r.stdout)
+        self.assertEqual(g.state()['units']['unifi.service'], 'active')
+        self.assertEqual((g.pgdata('18') / 'base.dat').read_text(), 'v1\n')
+        self.assertTrue((g.ssd / 'postgresql-14-apps' / 'base.dat').exists())
+        self.assertTrue((g.state_dir() / '14-apps.ssd-active').exists())
+        self.assertFalse(g.mounted(g.pgdata('18')))
+
+    def test_heal_refuses_a_damaged_old_copy(self):
+        g = Gateway(self)
+        self.upgraded_to_18(g, synced=False)
+        (g.ssd / 'postgresql-14-apps' / 'global' / 'pg_control').unlink()
         before = g.state()['units']
         r = g.offload()
         self.assertEqual(r.returncode, 1)
-        self.assertIn('was not synced from the SSD at the last shutdown', r.stdout)
+        self.assertIn('is not a PostgreSQL 14 data directory', r.stdout)
         self.assertEqual(g.state()['units'], before)
-        self.assertTrue((g.ssd / 'postgresql-14-apps' / 'base.dat').exists())
         self.assertTrue((g.state_dir() / '14-apps.ssd-active').exists())
-        self.assertFalse((g.state_dir() / '18-apps.ssd-active').exists())
-        self.assertFalse(g.mounted(g.pgdata('18')))
-
     def test_upgrade_while_bound_hands_over_by_itself(self):
         g = Gateway(self)
         self.first_offload(g)
@@ -370,15 +483,6 @@ class OffloadTests(unittest.TestCase):
         self.assertEqual((g.ssd / 'postgresql-18-apps' / 'base.dat').read_text(), 'v2\n')
         self.assertFalse((g.state_dir() / '14-apps.ssd-active').exists())
         self.assertTrue((g.state_dir() / '18-apps.ssd-active').exists())
-
-    def test_partly_damaged_old_copy_without_a_stamp_changes_nothing(self):
-        g = Gateway(self)
-        self.upgraded_to_18(g, synced=False)
-        (g.ssd / 'postgresql-14-apps' / 'global' / 'pg_control').unlink()
-        r = g.offload()
-        self.assertEqual(r.returncode, 1)
-        self.assertIn('was not synced from the SSD', r.stdout)
-        self.assertTrue((g.state_dir() / '14-apps.ssd-active').exists())
 
     def test_both_generations_defined_fails(self):
         g = Gateway(self)

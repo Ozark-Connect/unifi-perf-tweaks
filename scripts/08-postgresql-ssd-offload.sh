@@ -168,6 +168,8 @@ fi
 RESTART_UNITS="unifi.service"
 TMP_DIR=""
 MARKER_TMP=""
+HEAL_SERVER=""
+HEAL_UNITS_STOPPED=""
 MOUNT_ATTEMPTED=false
 
 wait_postmaster_exit() {
@@ -199,12 +201,17 @@ bind_matches() {
     [ "$source" = "$target" ]
 }
 
-restart_apps() {
+restart_units() {
     local u
-    for u in $RESTART_UNITS; do
+    for u in "$@"; do
         systemctl start "$u" || return 1
         systemctl is-active --quiet "$u" || return 1
     done
+}
+
+restart_apps() {
+    # shellcheck disable=SC2086
+    restart_units $RESTART_UNITS
 }
 
 recover() {
@@ -236,6 +243,12 @@ recover() {
         elif [ "$SSD_AUTHORITATIVE" = true ]; then
             log "Services left unchanged. SSD authority retained; the next run retries the bind."
         fi
+    fi
+    if [ -n "$HEAL_SERVER" ]; then
+        stop_heal_server || log "ERROR: Could not stop the temporary PostgreSQL server on $HEAL_SERVER."
+    fi
+    if [ -n "$HEAL_UNITS_STOPPED" ]; then
+        restart_units $HEAL_UNITS_STOPPED || log "ERROR: Could not restart $HEAL_UNITS_STOPPED."
     fi
     if [ -n "$TMP_DIR" ]; then
         rm -rf -- "$TMP_DIR" || log "ERROR: Could not remove temporary copy $TMP_DIR."
@@ -462,6 +475,7 @@ install_sync_unit() {
 # firmware then upgraded current data. Without it, the new cluster may hold the
 # eMMC data from before the offload; change nothing and keep the old SSD copy.
 HANDOVER=false
+HEAL=false
 if [ -n "$OLD_GEN" ]; then
     OLD_CLUSTER="$OLD_GEN-apps"
     OLD_MARKER="$STATE_DIR/$OLD_CLUSTER.ssd-active"
@@ -478,8 +492,15 @@ if [ -n "$OLD_GEN" ]; then
         # current data. Damage to the SSD would leave files, not an empty dir.
         HANDOVER=true
         log "UniFi OS moved the apps cluster from PostgreSQL $OLD_GEN to $PG_GEN while the SSD copy was bound: the upgrade emptied $OLD_SSD_DIR after reading it, so $PG_CLUSTER was built from current data."
+    elif [ -f "$OLD_SSD_DIR/global/pg_control" ] && [ "$(cat "$OLD_SSD_DIR/PG_VERSION" 2>/dev/null)" = "$OLD_GEN" ]; then
+        # The eMMC copy was not synced at the last shutdown, so $PG_CLUSTER
+        # may hold the data from before the offload. The SSD copy is current.
+        # Load it into $PG_CLUSTER before the handover (heal_new_cluster).
+        HEAL=true
+        HANDOVER=true
+        log "UniFi OS moved the apps cluster from PostgreSQL $OLD_GEN to $PG_GEN, but the eMMC copy was not synced from the SSD at the last shutdown. $PG_CLUSTER may hold data from before the SSD offload. Loading the current data from the SSD into $PG_CLUSTER."
     else
-        fail "UniFi OS moved the apps cluster from PostgreSQL $OLD_GEN to $PG_GEN, but the eMMC copy was not synced from the SSD at the last shutdown. $PG_CLUSTER may hold data from before the SSD offload. The current $OLD_CLUSTER data is kept on the SSD at $OLD_SSD_DIR, with its marker. No services changed. See docs/postgresql-ssd-offload.md, PostgreSQL generation change."
+        fail "UniFi OS moved the apps cluster from PostgreSQL $OLD_GEN to $PG_GEN, but the eMMC copy was not synced from the SSD at the last shutdown, and the SSD copy at $OLD_SSD_DIR is not a PostgreSQL $OLD_GEN data directory. $PG_CLUSTER may hold data from before the SSD offload. No services changed. See docs/postgresql-ssd-offload.md, PostgreSQL generation change."
     fi
 fi
 
@@ -591,6 +612,134 @@ done
 SSD_PG_DIR="$SSD_MOUNT/postgresql-$PG_CLUSTER"
 log "SSD mount: $SSD_MOUNT"
 
+# ─── Heal the new cluster from the old SSD copy ───
+# Reached only when the firmware built $PG_CLUSTER from an eMMC copy that was
+# not synced at the last shutdown. The current data is the old generation's
+# SSD copy. Dump it with a temporary PostgreSQL $OLD_GEN server on a copy of it
+# (the firmware that moves generations has shipped the old binaries for
+# pg_upgrade). Without those binaries, use the newest 09 archive, which loses
+# the writes after it. Restore the dump into $PG_CLUSTER with Network stopped,
+# then hand over as usual. Everything is kept in $HEAL_DIR on the SSD: the
+# dump that was loaded and a dump of $PG_CLUSTER from before the load.
+HEAL_PORT=5499
+stop_heal_server() {
+    local dir=$HEAL_SERVER
+    [ -n "$dir" ] || return 0
+    runuser -u postgres -- timeout --kill-after=10s 120s \
+        "/usr/lib/postgresql/$OLD_GEN/bin/pg_ctl" -D "$dir" -m fast -w -t 90 stop >/dev/null || return 1
+    HEAL_SERVER=""
+}
+
+# Dump the old SSD copy through a temporary server on a copy of it, so the
+# copy that 08 keeps is never started or changed.
+dump_old_copy() {
+    local bin="/usr/lib/postgresql/$OLD_GEN/bin" snap="$HEAL_DIR/pgdata-$OLD_GEN" run="$HEAL_DIR/run"
+    [ -x "$bin/postgres" ] && [ -x "$bin/pg_ctl" ] || { log "PostgreSQL $OLD_GEN binaries are not installed."; return 1; }
+    mkdir -m 0700 "$snap" "$run" || return 1
+    cp -a -- "$OLD_SSD_DIR"/. "$snap"/ || return 1
+    rm -f -- "$snap/postmaster.pid" "$snap/postmaster.opts"
+    : > "$run/postgresql.conf" && : > "$run/pg_ident.conf" || return 1
+    echo 'local all all peer' > "$run/pg_hba.conf" || return 1
+    chown -R postgres:postgres "$snap" "$run" || return 1
+    HEAL_SERVER=$snap
+    # No TCP; the socket lives in $run. The cluster's own conf/ was removed
+    # with the old cluster, so empty files stand in for it.
+    runuser -u postgres -- timeout --kill-after=10s 300s "$bin/pg_ctl" -D "$snap" -w -t 240 -l "$run/server.log" \
+        -o "-c config_file=$run/postgresql.conf -c hba_file=$run/pg_hba.conf -c ident_file=$run/pg_ident.conf -c listen_addresses='' -c unix_socket_directories=$run -c shared_buffers=32MB -c max_connections=10 -p $HEAL_PORT" \
+        start >/dev/null || { log "Temporary PostgreSQL $OLD_GEN server did not start; see $run/server.log."; HEAL_SERVER=""; return 1; }
+    if ! runuser -u postgres -- timeout --kill-after=10s 1800s "$NEW_BIN/pg_dump" -w -h "$run" -p "$HEAL_PORT" -Fc \
+        -f "$HEAL_DIR/unifi-network.dump" "$NETWORK_DB"; then
+        log "pg_dump of the old SSD copy failed."
+        stop_heal_server
+        return 1
+    fi
+    stop_heal_server || return 1
+    rm -rf -- "$snap"
+    HEAL_SOURCE="the PostgreSQL $OLD_GEN SSD copy"
+}
+
+# Fallback: the newest valid 09 archive (SSD, then the weekly eMMC copy).
+dump_from_backup() {
+    local archive file digest line checksums stored at best="" best_at=""
+    for archive in "$SSD_MOUNT/unifi-pg-backup/unifi-pg.tar" /data/unifi-pg-backup/unifi-pg.tar.gz; do
+        [ -f "$archive" ] && [ ! -L "$archive" ] || continue
+        checksums=""
+        for file in unifi-network.dump apps-globals.sql; do
+            line=$(tar -xOf "$archive" "./$file" | sha256sum) || continue 2
+            read -r digest _ <<< "$line"
+            checksums+="$digest  $file"$'\n'
+        done
+        stored=$(tar -xOf "$archive" ./SHA256SUMS) || continue
+        [ "$stored" = "${checksums%$'\n'}" ] || { log "Backup $archive fails its checksums; skipped."; continue; }
+        at=$(tar -xOf "$archive" ./completed-at) || continue
+        [[ "$at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || continue
+        if [ -z "$best" ] || [[ "$at" > "$best_at" ]]; then
+            best=$archive
+            best_at=$at
+        fi
+    done
+    [ -n "$best" ] || { log "No valid 09 backup archive found."; return 1; }
+    tar -xOf "$best" ./unifi-network.dump > "$HEAL_DIR/unifi-network.dump" || return 1
+    chown postgres:postgres "$HEAL_DIR/unifi-network.dump" || return 1
+    HEAL_SOURCE="the 09 backup completed at $best_at ($best). Writes after it are lost"
+}
+
+write_old_stamp() {
+    local tmp
+    tmp=$(mktemp "$OLD_STAMP.tmp.XXXXXX") || return 1
+    if printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$OLD_SSD_DIR" > "$tmp" && sync -f "$tmp" && \
+       mv -T "$tmp" "$OLD_STAMP" && sync -f "$STATE_DIR"; then
+        return 0
+    fi
+    rm -f -- "$tmp"
+    return 1
+}
+
+heal_new_cluster() {
+    local need avail u units=""
+    need=$(du -sk "$OLD_SSD_DIR" | cut -f1) || return 1
+    avail=$(df -Pk "$SSD_MOUNT" | awk 'NR == 2 { print $4 }') || return 1
+    [ "$avail" -gt $((need * 3 + 65536)) ] || { log "Not enough SSD space to heal (${need} KiB copy, ${avail} KiB free)."; return 1; }
+    HEAL_DIR="$SSD_MOUNT/unifi-pg-heal-$(date +%Y%m%d%H%M%S)-$$"
+    mkdir -m 0700 "$HEAL_DIR" && chown postgres:postgres "$HEAL_DIR" || return 1
+    NEW_BIN="/usr/lib/postgresql/$PG_GEN/bin"
+    [ -x "$NEW_BIN/pg_dump" ] && [ -x "$NEW_BIN/pg_restore" ] || { log "PostgreSQL $PG_GEN client binaries not found."; return 1; }
+    if ! dump_old_copy; then
+        [ -n "$HEAL_SERVER" ] || rm -rf -- "$HEAL_DIR/pgdata-$OLD_GEN" "$HEAL_DIR/run" "$HEAL_DIR/unifi-network.dump"
+        log "Falling back to the newest 09 backup."
+        dump_from_backup || return 1
+    fi
+    log "Loading $HEAL_SOURCE into $PG_CLUSTER."
+    runuser -u postgres -- timeout --kill-after=10s 1800s "$NEW_BIN/pg_dump" -w -h "$PG_SOCKET_DIR" -p "$CLUSTER_PORT" -Fc \
+        -f "$HEAL_DIR/pre-heal-$PG_CLUSTER.dump" "$NETWORK_DB" || { log "Cannot dump $PG_CLUSTER before the load."; return 1; }
+    # Network and every other active dependent of the cluster stop for the load.
+    for u in $(systemctl list-dependencies --reverse --plain --no-legend "$PG_UNIT" | sed 's/^[[:space:]]*//' | grep '\.service$' | grep -vx "$PG_UNIT"); do
+        case "$(systemctl is-active "$u")" in
+            active|activating|reloading) units="$units $u" ;;
+        esac
+    done
+    case " $units " in *" unifi.service "*) ;; *) units="unifi.service$units" ;; esac
+    HEAL_UNITS_STOPPED=$units
+    for u in $units; do
+        systemctl stop "$u" || return 1
+    done
+    # One transaction: a failed load leaves $PG_CLUSTER as it was.
+    runuser -u postgres -- timeout --kill-after=10s 1800s "$NEW_BIN/pg_restore" -w -h "$PG_SOCKET_DIR" -p "$CLUSTER_PORT" \
+        --exit-on-error --single-transaction --clean --if-exists -d "$NETWORK_DB" "$HEAL_DIR/unifi-network.dump" \
+        || { log "pg_restore into $PG_CLUSTER failed; $PG_CLUSTER is unchanged."; return 1; }
+    # $PG_CLUSTER now holds the current data. Record it as the stamp would, so
+    # a rerun after a later failure hands over without loading the old copy
+    # again over newer writes.
+    write_old_stamp || { log "Cannot record the load in $OLD_STAMP."; return 1; }
+    # shellcheck disable=SC2086
+    restart_units $units || return 1
+    HEAL_UNITS_STOPPED=""
+    log "Loaded $HEAL_SOURCE into $PG_CLUSTER. Dumps kept in $HEAL_DIR."
+}
+
+if [ "$HEAL" = true ]; then
+    heal_new_cluster || fail "Could not load the current data into $PG_CLUSTER. Network runs on $PG_CLUSTER, which may hold data from before the SSD offload. The $OLD_CLUSTER SSD copy at $OLD_SSD_DIR and its marker are kept. See docs/postgresql-ssd-offload.md, PostgreSQL generation change."
+fi
 # ─── Retire the older generation's offload ───
 # Its SSD copy is superseded by $PG_CLUSTER, which the firmware built from
 # current data. Move it aside, never delete it, then retire its marker and

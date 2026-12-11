@@ -177,12 +177,22 @@ The scripts accept `14-apps` or `18-apps`, whichever the firmware defines; both 
 |---|---|---|---|
 | `14-apps.ssd-active` | `18-apps` | present | The upgrade read current data. Move the SSD copy aside to `postgresql-14-apps.superseded-<timestamp>`, move the 14 marker and stamp to `/data/unifi-pg-ssd/superseded-14-apps-<timestamp>/`, then offload `18-apps` as a first migration. |
 | `14-apps.ssd-active` | `18-apps` | absent, SSD 14 directory empty | The upgrade ran while the 14 copy was bound. Hand over, as above. |
-| `14-apps.ssd-active` | `18-apps` | absent, SSD 14 copy has files | Log an error, change nothing. The SSD 14 copy and its marker stay. `09` pauses backups. |
+| `14-apps.ssd-active` | `18-apps` | absent, SSD 14 copy is a PostgreSQL 14 data directory | `18-apps` may hold the offload snapshot. Load the current data into it (below), then hand over, as above. |
+| `14-apps.ssd-active` | `18-apps` | absent, SSD 14 copy damaged (files, but no `global/pg_control` or a wrong `PG_VERSION`) | Log an error, change nothing. The SSD 14 copy and its marker stay. `09` pauses backups. |
 | `18-apps.ssd-active` | `14-apps` | any | Downgrade. Log an error, change nothing. |
 
-The upgrade may also come from the Network app package rather than UniFi OS: Protect owns its 9.6 to 14 upgrade (`/usr/bin/unifi-protect-db-cluster-upgrade`, package `unifi-protect`), run from a boot-time unit the same way. An upgrade that runs at package install, while the 14 copy is bound, reads the SSD copy and deletes it through the bind. Then `18-apps` is current, and the SSD 14 copy directory is empty. 08 treats an empty directory as this case and hands over by itself, as with a stamp. A copy that still has files but no stamp is never handed over.
+The upgrade may also come from the Network app package rather than UniFi OS: Protect owns its 9.6 to 14 upgrade (`/usr/bin/unifi-protect-db-cluster-upgrade`, package `unifi-protect`), run from a boot-time unit the same way. An upgrade that runs at package install, while the 14 copy is bound, reads the SSD copy and deletes it through the bind. Then `18-apps` is current, and the SSD 14 copy directory is empty. 08 treats an empty directory as this case and hands over by itself, as with a stamp. A copy that still has files is never handed over without a stamp or the load below.
 
-Recovery when the stamp was absent and the SSD 14 copy has files (power loss, unclean stop, failed copy at the last shutdown): Network runs on `18-apps`, which may hold data from before the offload. The last good data is the newest 09 archive, taken from the SSD 14 copy before the upgrade. Stop Network, restore that archive into `18-apps` (see [Manual backup](#manual-backup), with `--cluster 18/apps`), and start Network. Then move the SSD 14 copy aside, archive `14-apps.ssd-active` outside `/data/unifi-pg-ssd/`, and run `08` to offload `18-apps`. Delete the `.superseded-` copy only after Network is verified on PostgreSQL 18.
+**Loading the current data into `18-apps`.** This covers a missing stamp with an intact SSD 14 copy: power loss, an unclean stop, or a failed copy at the last shutdown. Every step logs, and all files stay in `<ssd>/unifi-pg-heal-<timestamp>/`.
+
+1. The SSD needs free space for three times the SSD 14 copy.
+2. If the PostgreSQL 14 binaries are still installed (a firmware that moves generations ships them for `pg_upgrade`), copy the SSD 14 copy into the heal directory and start a temporary PostgreSQL 14 server on that copy. It uses port 5499, a private socket and no TCP. The SSD 14 copy itself is never started or changed. `pg_dump` (the PostgreSQL 18 client) dumps `unifi-network`, then the server stops and the copy is deleted. Nothing is lost up to the last stop.
+3. Otherwise, or if that fails, use the newest 09 archive that passes its checksums: SSD, then the weekly eMMC copy. Writes after that backup are lost, and the log says so.
+4. Dump `18-apps` as it is, to `pre-heal-18-apps.dump`.
+5. Stop Network and every other active service that depends on the cluster. Load the dump into `18-apps` with `pg_restore --single-transaction --clean --if-exists`, then start the services again. A failed load leaves `18-apps` unchanged, restarts Network, and keeps the SSD 14 copy and its marker.
+6. Write the 14 stamp, so a rerun after a later failure hands over without loading the old copy again. Then hand over as with a stamp.
+
+Network runs on the `18-apps` snapshot from boot until the load, so writes in that window are replaced. A load that fails (for example, a role the dump needs is missing in `18-apps`) needs a person: restore manually (see [Manual backup](#manual-backup), with `--cluster 18/apps`), then archive `14-apps.ssd-active` outside `/data/unifi-pg-ssd/` and run `08`. Delete the `.superseded-` copy and the heal directory only after Network is verified on PostgreSQL 18.
 
 This is anticipatory: the move is not in any firmware we have checked. Each compat round checks for `/etc/default/postgresql/18-apps`, a `postgresql-18` package and a new upgrade unit, and reads that unit against this design.
 
