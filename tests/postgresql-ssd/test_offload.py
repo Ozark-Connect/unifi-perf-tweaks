@@ -349,6 +349,27 @@ class OffloadTests(unittest.TestCase):
         self.assertFalse((g.state_dir() / '18-apps.ssd-active').exists())
         self.assertFalse(g.mounted(g.pgdata('18')))
 
+    def test_upgrade_while_bound_is_reported_as_current(self):
+        g = Gateway(self)
+        self.first_offload(g)
+        (g.pgdata('14') / 'base.dat').write_text('v2\n')
+        # A runtime upgrade reads the bound SSD copy, then deletes the old data through the bind.
+        for p in list(g.pgdata('14').iterdir()):
+            shutil.rmtree(p) if p.is_dir() else p.unlink()
+        s = g.state()
+        s['units'] = {}
+        g.save(s)
+        subprocess.run(['umount', str(g.pgdata('14'))], check=True)
+        shutil.rmtree(g.cluster_dir('14'))
+        g.firmware('18', data='v2')
+        g.boot('18')
+        before = g.state()['units']
+        r = g.offload()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('most likely ran while that copy was bound', r.stdout)
+        self.assertEqual(g.state()['units'], before)
+        self.assertTrue((g.state_dir() / '14-apps.ssd-active').exists())
+
     def test_both_generations_defined_fails(self):
         g = Gateway(self)
         g.firmware('14')

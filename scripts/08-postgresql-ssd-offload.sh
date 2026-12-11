@@ -469,6 +469,12 @@ if [ -n "$OLD_GEN" ]; then
     read_state_file "$OLD_MARKER" || fail "Invalid SSD authority marker $OLD_MARKER. Manual recovery required. No services changed."
     OLD_SSD_DIR=$STATE_SOURCE
     if ! read_state_file "$OLD_STAMP" || [ "$STATE_SOURCE" != "$OLD_SSD_DIR" ]; then
+        # An upgrade that ran while the old cluster was bound (a package
+        # install, not a boot) read the SSD copy and then deleted it through
+        # the bind. Then $PG_CLUSTER is current; never restore over it.
+        if [ ! -f "$OLD_SSD_DIR/global/pg_control" ]; then
+            fail "UniFi OS moved the apps cluster from PostgreSQL $OLD_GEN to $PG_GEN, and the SSD copy at $OLD_SSD_DIR has no global/pg_control. The upgrade most likely ran while that copy was bound and read current data. No services changed. Verify Network shows current data, then follow docs/postgresql-ssd-offload.md, PostgreSQL generation change."
+        fi
         fail "UniFi OS moved the apps cluster from PostgreSQL $OLD_GEN to $PG_GEN, but the eMMC copy was not synced from the SSD at the last shutdown. $PG_CLUSTER may hold data from before the SSD offload. The current $OLD_CLUSTER data is kept on the SSD at $OLD_SSD_DIR, with its marker. No services changed. See docs/postgresql-ssd-offload.md, PostgreSQL generation change."
     fi
     HANDOVER=true
