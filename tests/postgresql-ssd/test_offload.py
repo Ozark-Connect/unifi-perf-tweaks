@@ -70,6 +70,9 @@ if name == 'systemctl':
 if name == 'runuser':
     cmd = args[args.index('--') + 1:]
     if Path(cmd[0]).name != 'psql':
+        if s.get('real_pg'):
+            # Real PostgreSQL binaries must run as the postgres user.
+            os.execv('/usr/sbin/runuser', ['runuser', *args])
         import subprocess
         sys.exit(subprocess.run(cmd).returncode)
     query = args[-1]
@@ -116,7 +119,7 @@ if name == 'sleep':
 if name in ('chown', 'stat'):
     # The test host has no postgres user: map it to root, both ways.
     import subprocess
-    real = [a.replace('postgres:postgres', 'root:root') if name == 'chown' else a for a in args]
+    real = [a.replace('postgres:postgres', 'root:root') if name == 'chown' and not s.get('real_pg') else a for a in args]
     r = subprocess.run(['/usr/bin/' + name, *real], capture_output=True, text=True)
     out = r.stdout
     if name == 'stat' and any('%U' in a or '%G' in a for a in args): out = out.replace('root', 'postgres')
@@ -135,8 +138,10 @@ def rewrite(text, root):
 class Gateway:
     """A temporary root standing in for one gateway."""
 
-    def __init__(self, test):
+    def __init__(self, test, real_pg=False):
         self.root = Path(tempfile.mkdtemp(prefix='pgssd-'))
+        if real_pg:
+            self.root.chmod(0o755)          # the postgres user must reach the SSD
         test.addCleanup(self.close)
         self.ssd = self.root / 'volume1'
         self.ssd.mkdir()
@@ -151,6 +156,10 @@ class Gateway:
             (self.root / d).mkdir(parents=True)
         for gen in ('14', '18'):
             pgbin = self.root / 'usr/lib/postgresql' / gen / 'bin'
+            if real_pg:
+                pgbin.parent.mkdir(parents=True)
+                pgbin.symlink_to(f'/usr/lib/postgresql/{gen}/bin')
+                continue
             pgbin.mkdir(parents=True)
             for name in ('pg_ctl', 'pg_dump', 'pg_restore', 'postgres'):
                 (pgbin / name).write_text(STUB)
@@ -161,7 +170,7 @@ class Gateway:
             dst = self.scripts / src.name
             dst.write_text(rewrite(src.read_text(), self.root))
             dst.chmod(0o755)
-        self.save({'units': {}, 'gen': '14'})
+        self.save({'units': {}, 'gen': '14', 'real_pg': real_pg})
 
     def close(self):
         # Unmount every mount under the root, deepest first.
@@ -516,6 +525,106 @@ class OffloadTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn('Backups are paused', r.stdout)
         self.assertTrue((g.root / 'etc/cron.d/postgresql-ssd-backup').exists())
+
+
+def real_pg_available():
+    import pwd
+    try:
+        pwd.getpwnam('postgres')
+    except KeyError:
+        return False
+    return all(Path(f'/usr/lib/postgresql/{g}/bin/{b}').exists()
+               for g in ('14', '18') for b in ('postgres', 'pg_ctl', 'initdb', 'psql', 'pg_dump', 'pg_restore'))
+
+
+SCHEMA = '''
+CREATE SCHEMA config AUTHORIZATION unifi_network_admin;
+CREATE SCHEMA stats AUTHORIZATION unifi_network_admin;
+SET ROLE unifi_network_admin;
+CREATE TABLE config.settings (k text PRIMARY KEY, v text NOT NULL);
+CREATE TABLE stats.samples (id bigserial PRIMARY KEY, at timestamptz NOT NULL DEFAULT now(), value double precision);
+'''
+
+
+@unittest.skipUnless(real_pg_available() or os.environ.get('PG_REAL_REQUIRED'),
+                     'needs PostgreSQL 14 and 18 from apt.postgresql.org and a postgres user')
+class RealPostgresTests(unittest.TestCase):
+    """The heal against real PostgreSQL: a temporary 14 server on a copy of the SSD copy,
+    pg_dump with the 18 client, pg_restore into a running 18 server. systemd stays stubbed.
+    The fixture mirrors a real unifi-network: owner unifi_network_admin, own schemas, C.UTF-8."""
+
+    def pg(self, gen, *args, **kw):
+        return subprocess.run(['runuser', '-u', 'postgres', '--', f'/usr/lib/postgresql/{gen}/bin/{args[0]}', *args[1:]],
+                              check=True, capture_output=True, text=True, **kw)
+
+    def initdb(self, gen, data):
+        data.mkdir(mode=0o700)
+        shutil.chown(data, 'postgres', 'postgres')
+        self.pg(gen, 'initdb', '-D', str(data), '-E', 'UTF8', '--locale=C.UTF-8', '-A', 'trust')
+
+    def sql(self, gen, sock, port, db, text):
+        return self.pg(gen, 'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-h', str(sock), '-p', str(port), '-d', db,
+                       '-Atc', text).stdout.strip()
+
+    def populate(self, gen, sock, port, site):
+        self.sql(gen, sock, port, 'postgres', 'CREATE ROLE unifi_network_admin LOGIN')
+        self.sql(gen, sock, port, 'postgres', 'CREATE DATABASE "unifi-network" OWNER unifi_network_admin')
+        self.pg(gen, 'psql', '-X', '-v', 'ON_ERROR_STOP=1', '-h', str(sock), '-p', str(port), '-d', 'unifi-network',
+                '-c', SCHEMA + f"INSERT INTO config.settings VALUES ('site', '{site}');"
+                + "INSERT INTO stats.samples (value) SELECT g FROM generate_series(1, 5000) g;")
+
+    def tree_digest(self, path):
+        import hashlib
+        h = hashlib.sha256()
+        for p in sorted(path.rglob('*')):
+            if p.is_file():
+                h.update(str(p.relative_to(path)).encode())
+                h.update(p.read_bytes())
+        return h.hexdigest()
+
+    def test_heal_loads_the_real_14_copy_into_a_real_18_cluster(self):
+        self.assertTrue(real_pg_available(), 'PG_REAL_REQUIRED is set, but PostgreSQL 14 and 18 are not installed')
+        g = Gateway(self, real_pg=True)
+        work = Path(tempfile.mkdtemp(prefix='pgreal-'))
+        work.chmod(0o755)
+        self.addCleanup(shutil.rmtree, work, True)
+
+        # The SSD 14 copy: current data, cleanly stopped, as at the last shutdown.
+        old = g.ssd / 'postgresql-14-apps'
+        self.initdb('14', old)
+        self.pg('14', 'pg_ctl', '-D', str(old), '-w', '-o', f"-p 5498 -k {work} -c listen_addresses=''", 'start')
+        self.populate('14', work, 5498, 'current')
+        self.sql('14', work, 5498, 'unifi-network', "UPDATE config.settings SET v = 'current'")
+        self.pg('14', 'pg_ctl', '-D', str(old), '-m', 'fast', '-w', 'stop')
+        before = self.tree_digest(old)
+
+        # 18-apps as the firmware built it from the stale eMMC snapshot, running on the cluster's socket.
+        new = work / 'pg18'
+        self.initdb('18', new)
+        sock = Path('/var/run/postgresql')
+        self.pg('18', 'pg_ctl', '-D', str(new), '-w', '-o', f"-p 5434 -k {sock} -c listen_addresses=''", 'start')
+        self.addCleanup(lambda: self.pg('18', 'pg_ctl', '-D', str(new), '-m', 'immediate', '-w', 'stop'))
+        self.populate('18', sock, 5434, 'stale')
+
+        g.state_dir().mkdir(parents=True)
+        (g.state_dir() / '14-apps.ssd-active').write_text(f'2026-12-01T00:00:00Z {old}\n')
+        g.firmware('18', data='stale')
+        g.boot('18')
+        r = g.offload()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('Loaded the PostgreSQL 14 SSD copy into 18-apps', r.stdout)
+
+        self.assertEqual(self.sql('18', sock, 5434, 'unifi-network', "SELECT v FROM config.settings WHERE k = 'site'"), 'current')
+        self.assertEqual(self.sql('18', sock, 5434, 'unifi-network', 'SELECT count(*) FROM stats.samples'), '5000')
+        self.assertEqual(self.sql('18', sock, 5434, 'unifi-network',
+                                  "SELECT DISTINCT pg_get_userbyid(relowner) FROM pg_class WHERE relnamespace = 'config'::regnamespace"),
+                         'unifi_network_admin')
+        heal = list(g.ssd.glob('unifi-pg-heal-*'))[0]
+        self.assertTrue((heal / 'pre-heal-18-apps.dump').stat().st_size > 0)
+        self.assertFalse((heal / 'pgdata-14').exists())
+        superseded = list(g.ssd.glob('postgresql-14-apps.superseded-*'))[0]
+        self.assertEqual(self.tree_digest(superseded), before)     # the kept copy was never started
+        self.assertNotIn('heal_server', g.state())
 
 
 if __name__ == '__main__':
