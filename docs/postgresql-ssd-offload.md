@@ -1,7 +1,7 @@
 # postgresql-ssd-offload
 
 **Script:** [`scripts/08-postgresql-ssd-offload.sh`](../scripts/08-postgresql-ssd-offload.sh)
-**Compatibility:** UCG-Fiber/UCG-Max with NVMe SSD, PostgreSQL `14/apps`, port **5434**, UniFi Network in PostgreSQL mode. UCG-Max has not been hardware-verified.
+**Compatibility:** UCG-Fiber/UCG-Max with NVMe SSD, PostgreSQL `14/apps` or `18/apps` (see [PostgreSQL generation change](#postgresql-generation-change)), port **5434**, UniFi Network in PostgreSQL mode. UCG-Max has not been hardware-verified.
 **Risk level:** Medium - moves database I/O to a different device. Missing-SSD fallback may use stale eMMC data; it is not lossless recovery.
 
 This is the PostgreSQL counterpart of [mongodb-ssd-offload](mongodb-ssd-offload.md). Network 11.0.81 migrates the Network app from MongoDB to PostgreSQL, so `06-mongodb-ssd-offload.sh` no longer covers the live database.
@@ -63,7 +63,19 @@ Failure handling depends on where the run fails. Previous SSD copies are always 
 
 An existing, verified bind exits before any database check. A rerun on an offloaded gateway, for example a Network Optimizer redeploy, never stops services.
 
-**Limit:** this is not a boot interlock and installs no systemd hooks. Firmware may start Network on eMMC before late binding. Lock contention exits without changing services; skipped hooks and power loss can likewise expose stale eMMC data. Do not clear authority merely to get the app running.
+### Shutdown sync
+
+After every verified bind, the script installs `unifi-pg-ssd-sync.service` and its helper `/data/unifi-pg-ssd/shutdown-sync.sh`. The unit does nothing at start. At shutdown it stops after `postgresql@<cluster>.service` and before the SSD and PGDATA unmount, and its helper copies the SSD PGDATA over the eMMC copy:
+
+1. Checks the marker names the bound SSD copy, the cluster unit is inactive, `postmaster.pid` is gone (a clean stop) and `global/pg_control` exists. Any failed check logs and copies nothing.
+2. Removes the stamp `/data/unifi-pg-ssd/<cluster>.emmc-synced`, unmounts the bind, and copies the SSD PGDATA with `cp -a` into a new directory beside the eMMC PGDATA (240 s limit), then swaps the two and deletes the old one. The eMMC needs free space for a second copy; without it, the helper copies nothing. `rsync` would copy less, but no firmware ships it.
+3. Syncs and writes the stamp: UTC time and the SSD source.
+
+At the next boot, the script removes the stamp before it starts PostgreSQL on the SSD. So the stamp exists only while the eMMC copy equals the SSD copy. A power loss, an unclean stop or a failed copy leaves no stamp. `/etc` does not survive a firmware upgrade; the script installs the unit again at every boot.
+
+The sync exists for firmware that upgrades the apps cluster at boot, before the hook runs (see [PostgreSQL generation change](#postgresql-generation-change)). It also means Network starts on current data, not the offload snapshot, in the boot window before the bind. The copy adds shutdown time and eMMC writes: one full copy of PGDATA per clean shutdown.
+
+**Limit:** this is not a boot interlock. Firmware may start Network on eMMC before late binding. Lock contention exits without changing services; skipped hooks and power loss can likewise expose stale eMMC data. Do not clear authority merely to get the app running.
 
 ### Known costs
 
@@ -151,9 +163,25 @@ Boot hooks must be **executable**. A non-executable `.sh` may be sourced by the 
 
 - **UniFi Network upgrades:** An intact bind keeps database schema changes on SSD. Changes to the database backend or cluster layout require compatibility review.
 - **UniFi OS upgrades:** `/data/on_boot.d/`, the authority marker and SSD data persist. The boot hook reapplies the bind, and `09` reinstalls the backup cron. Keep a fresh off-device backup before upgrading.
-- **Upgrades that change the cluster:** The script rejects unsupported layouts but cannot protect migrations that firmware performs before the hook runs. Revert before an upgrade that changes PostgreSQL version, paths or setup behavior.
+- **Upgrades that change the cluster:** The script rejects unsupported layouts. A move of the apps cluster from PostgreSQL 14 to 18 is handled below; revert before any other upgrade that changes paths or setup behavior.
 - **SSD missing at boot/manual execution:** With unmounted PGDATA, services are left unchanged on eMMC. Authority is retained, and the next successful run rebinds SSD without copying fallback eMMC data. Without authority, initial migration is skipped. An SSD failure while already bound does not automatically switch to eMMC.
 - **Factory reset:** Wipes `/data`, including the marker and the eMMC copy. If the SSD copy survives, the next run finds no marker and moves it aside to a `.stale-` dir before it migrates the new eMMC data. Nothing is overwritten.
+
+### PostgreSQL generation change
+
+Network 11.1.65 and later prepare a PostgreSQL 18 apps cluster, `18-apps`, next to `14-apps`. UniFi OS ships `/etc/default/postgresql/<generation>-apps` only for the generation it runs; no firmware ships `18-apps` yet. When UniFi OS last moved a cluster to a new PostgreSQL version (`main`, 9.6 to 14), it ran `pg_upgrade` from a oneshot unit at boot, before the cluster started, then deleted the old data. If the apps move works the same way, it runs before this hook and reads the eMMC copy. Without the [shutdown sync](#shutdown-sync), that copy is the offload snapshot, and Network would come up on old data with no warning.
+
+The scripts accept `14-apps` or `18-apps`, whichever the firmware defines; both at once is an error. The marker and the firmware's generation decide:
+
+| Marker | Firmware defines | Stamp for the marker's copy | Action |
+|---|---|---|---|
+| `14-apps.ssd-active` | `18-apps` | present | The upgrade read current data. Move the SSD copy aside to `postgresql-14-apps.superseded-<timestamp>`, move the 14 marker and stamp to `/data/unifi-pg-ssd/superseded-14-apps-<timestamp>/`, then offload `18-apps` as a first migration. |
+| `14-apps.ssd-active` | `18-apps` | absent | Log an error, change nothing. The SSD 14 copy and its marker stay. `09` pauses backups. |
+| `18-apps.ssd-active` | `14-apps` | any | Downgrade. Log an error, change nothing. |
+
+Recovery when the stamp was absent (power loss, unclean stop, failed copy at the last shutdown): Network runs on `18-apps`, which may hold data from before the offload. The last good data is the newest 09 archive, taken from the SSD 14 copy before the upgrade. Stop Network, restore that archive into `18-apps` (see [Manual backup](#manual-backup), with `--cluster 18/apps`), and start Network. Then move the SSD 14 copy aside, archive `14-apps.ssd-active` outside `/data/unifi-pg-ssd/`, and run `08` to offload `18-apps`. Delete the `.superseded-` copy only after Network is verified on PostgreSQL 18.
+
+This is anticipatory: the move is not in any firmware we have checked. Each compat round checks for `/etc/default/postgresql/18-apps`, a `postgresql-18` package and a new upgrade unit, and reads that unit against this design.
 
 ## Reverting
 
@@ -165,17 +193,18 @@ Copy the current, readable SSD data back; do not select the old eMMC snapshot un
 bash <<'EOF'
 set -euo pipefail
 SSD_MOUNT="/volume/<verified-uuid>" # Or /volume1; confirm with findmnt.
-SSD_PG_DIR="$SSD_MOUNT/postgresql-14-apps"
-PG_DATA=/data/postgresql/14/apps/data
+GEN=14 # The generation in /etc/default/postgresql/<GEN>-apps: 14, or 18 after the move.
+SSD_PG_DIR="$SSD_MOUNT/postgresql-$GEN-apps"
+PG_DATA=/data/postgresql/$GEN/apps/data
 STATE_DIR=/data/unifi-pg-ssd
 test -f "$SSD_PG_DIR/global/pg_control"
-test "$(cat "$SSD_PG_DIR/PG_VERSION")" = 14
+test "$(cat "$SSD_PG_DIR/PG_VERSION")" = "$GEN"
 exec 9>/run/postgresql-ssd-offload.lock
 flock -n 9
 systemctl stop unifi.service
-systemctl stop postgresql@14-apps.service
+systemctl stop postgresql@$GEN-apps.service
 test ! -e "$PG_DATA/postmaster.pid"
-case "$(systemctl is-active postgresql@14-apps.service)" in
+case "$(systemctl is-active postgresql@$GEN-apps.service)" in
     inactive|failed) ;;
     *) echo "Cluster not stopped; aborting" >&2; exit 1 ;;
 esac
@@ -198,13 +227,17 @@ test ! -e "$OLD_DATA"
 mv -T "$PG_DATA" "$OLD_DATA"
 mv -T "$NEW_DATA" "$PG_DATA"
 sync -f "$PG_DATA"
-rm -f "$STATE_DIR/14-apps.ssd-active"
+rm -f "$STATE_DIR/$GEN-apps.ssd-active" "$STATE_DIR/$GEN-apps.emmc-synced"
 sync -f "$STATE_DIR"
-systemctl start postgresql@14-apps.service
+# The shutdown sync copies nothing without the marker; remove it anyway.
+systemctl stop unifi-pg-ssd-sync.service || true
+rm -f /etc/systemd/system/unifi-pg-ssd-sync.service "$STATE_DIR/shutdown-sync.sh"
+systemctl daemon-reload
+systemctl start postgresql@$GEN-apps.service
 runuser -u postgres -- psql -X -w -v ON_ERROR_STOP=1 -h /var/run/postgresql -p 5434 \
     -d unifi-network -Atc 'SELECT 1;'
 systemctl start unifi.service
-systemctl is-active --quiet postgresql@14-apps.service
+systemctl is-active --quiet postgresql@$GEN-apps.service
 systemctl is-active --quiet unifi.service
 printf 'Reverted; previous eMMC data retained at %s. Verify Network UI and 14/main.\n' "$OLD_DATA"
 EOF

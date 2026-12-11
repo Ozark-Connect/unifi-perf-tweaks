@@ -7,7 +7,8 @@
 #
 # UniFi Network 11.0.81+ migrates from MongoDB to PostgreSQL. The database
 # lives in the UniFi OS "apps" PostgreSQL cluster (port 5434), defined in
-# /etc/default/postgresql/14-apps, with this layout on the eMMC:
+# /etc/default/postgresql/14-apps (18-apps on a firmware that moves to
+# PostgreSQL 18, with 18 in each path below), with this layout on the eMMC:
 #
 #   /data/postgresql/14/apps/.configured   marker read by pg-cluster-setup
 #   /data/postgresql/14/apps/conf/         cluster config (symlinked from /etc/postgresql/14/apps)
@@ -29,7 +30,7 @@
 # on an offloaded gateway never stops services.
 #
 # Which copy is current: unlike 06, this script does NOT compare file mtimes.
-# postgresql@14-apps starts on the eMMC copy at every boot, before udm-boot
+# postgresql@<generation>-apps starts on the eMMC copy at every boot, before udm-boot
 # runs this script, and PostgreSQL rewrites global/pg_control on startup. So
 # the eMMC copy always looks newer, and an mtime check would overwrite the
 # SSD data with the eMMC snapshot on every reboot. Instead, a marker file
@@ -39,14 +40,32 @@
 #   - Marker present + SSD copy present: bind the SSD copy, no copy.
 #   - Marker absent + SSD copy present: the eMMC copy is current. Move the
 #     SSD copy aside (never deleted) and re-migrate.
+#
+# PostgreSQL generations: the Network app (11.1.65+) already prepares a
+# PostgreSQL 18 apps cluster ("18-apps") next to 14-apps, and UniFi OS ships
+# /etc/default/postgresql/<generation>-apps only for the generation it runs.
+# UniFi OS moved its core cluster from 9.6 to 14 with a oneshot that runs at
+# boot, before the cluster starts, and deletes the old data afterward. If the
+# apps cluster moves the same way, the upgrade runs before this script and
+# reads the eMMC copy, not the SSD copy. So:
+#   - After every verified bind, this script installs a systemd unit whose
+#     stop, at shutdown, copies the SSD copy back over the eMMC copy and
+#     writes a stamp ($STATE_DIR/<cluster>.emmc-synced). The stamp is removed
+#     before PostgreSQL starts on the SSD, so it exists only while the eMMC
+#     copy equals the SSD copy.
+#   - When the firmware defines a newer generation than the one the marker
+#     names, the stamp decides: present, the upgrade read current data, so the
+#     old SSD copy is moved aside and the new cluster is offloaded; absent,
+#     this script changes nothing and logs an error for manual recovery.
 
 # ─── Configuration ───
-PG_CLUSTER="14-apps"                 # <version>-<cluster>, matches /etc/default/postgresql/<name>
+SUPPORTED_GENERATIONS="14 18"        # PostgreSQL generations of the apps cluster, oldest first
 NETWORK_DB="unifi-network"           # Network app database; its presence gates the offload
 MAX_WAIT=60                          # Seconds to wait for the SSD mount and for PostgreSQL
 STATE_DIR="/data/unifi-pg-ssd"       # eMMC, outside the Ubiquiti-managed /data/postgresql tree
-MARKER="$STATE_DIR/$PG_CLUSTER.ssd-active"
-PG_UNIT="postgresql@$PG_CLUSTER.service"
+SYNC_UNIT="unifi-pg-ssd-sync.service"
+SYNC_UNIT_FILE="/etc/systemd/system/$SYNC_UNIT"
+SYNC_HELPER="$STATE_DIR/shutdown-sync.sh"
 
 LOG_TAG="postgresql-ssd-offload"
 
@@ -94,6 +113,48 @@ esac
 command -v flock >/dev/null || fail "Required command not found: flock."
 exec 9>/run/postgresql-ssd-offload.lock || fail "Cannot open the run lock."
 flock -n 9 || fail "Another database operation holds the lock. No services changed; retry manually after it finishes. This is not a boot interlock."
+
+marker_exists() {
+    [ -e "$1" ] || [ -L "$1" ]
+}
+
+# ─── Cluster generation ───
+# The firmware defines the apps cluster only for the generation it runs.
+PG_GEN=""
+for g in $SUPPORTED_GENERATIONS; do
+    [ -e "/etc/default/postgresql/$g-apps" ] || continue
+    [ -z "$PG_GEN" ] || fail "Both /etc/default/postgresql/$PG_GEN-apps and $g-apps exist. Only one apps cluster generation is supported."
+    PG_GEN=$g
+done
+if [ -z "$PG_GEN" ]; then
+    for g in $SUPPORTED_GENERATIONS; do
+        if marker_exists "$STATE_DIR/$g-apps.ssd-active"; then
+            fail "/etc/default/postgresql/$g-apps missing while SSD is authoritative."
+        fi
+    done
+    log "Not running: no /etc/default/postgresql/<generation>-apps. This firmware has no apps PostgreSQL cluster."
+    exit 0
+fi
+PG_CLUSTER="$PG_GEN-apps"
+MARKER="$STATE_DIR/$PG_CLUSTER.ssd-active"
+SYNC_STAMP="$STATE_DIR/$PG_CLUSTER.emmc-synced"
+PG_UNIT="postgresql@$PG_CLUSTER.service"
+
+# A marker for another generation means the firmware changed generations
+# since the last offload. Only an upgrade is handled.
+OLD_GEN=""
+for g in $SUPPORTED_GENERATIONS; do
+    [ "$g" != "$PG_GEN" ] || continue
+    marker_exists "$STATE_DIR/$g-apps.ssd-active" || continue
+    if [ "$g" -gt "$PG_GEN" ]; then
+        fail "SSD authority marker for $g-apps, but this firmware runs $PG_CLUSTER. A downgrade across PostgreSQL generations needs manual recovery. No services changed."
+    fi
+    [ -z "$OLD_GEN" ] || fail "SSD authority markers for more than one older generation. Manual recovery required."
+    OLD_GEN=$g
+done
+if [ -n "$OLD_GEN" ] && marker_exists "$MARKER"; then
+    fail "SSD authority markers for both $OLD_GEN-apps and $PG_CLUSTER. Manual recovery required. No services changed."
+fi
 
 SSD_AUTHORITATIVE=false
 if [ -e "$MARKER" ] || [ -L "$MARKER" ]; then
@@ -203,9 +264,9 @@ fi
 # shellcheck disable=SC1090
 . "$PG_ENV" || fail "Cannot read $PG_ENV."
 
-if [ "${PG_VERSION:-}" != 14 ] || [ "${CLUSTER_NAME:-}" != apps ] || \
-   [ "${DIR:-}" != /data/postgresql/14/apps ] || [ "${CLUSTER_PORT:-}" != 5434 ]; then
-    fail "Unexpected $PG_ENV layout. Only PostgreSQL 14/apps at port 5434 is supported."
+if [ "${PG_VERSION:-}" != "$PG_GEN" ] || [ "${CLUSTER_NAME:-}" != apps ] || \
+   [ "${DIR:-}" != "/data/postgresql/$PG_GEN/apps" ] || [ "${CLUSTER_PORT:-}" != 5434 ]; then
+    fail "Unexpected $PG_ENV layout. Only PostgreSQL $PG_GEN/apps at port 5434 is supported."
 fi
 PG_CLUSTER_DIR="$DIR"
 PG_DATA="$DIR/data"
@@ -236,11 +297,183 @@ detect_ssd_mount() {
     return 1
 }
 
-read_marker_source() {
-    [ -f "$MARKER" ] && [ ! -L "$MARKER" ] || return 1
-    read -r MARKER_TIME MARKER_SOURCE < "$MARKER" || return 1
-    [ -n "$MARKER_TIME" ] && [ -n "$MARKER_SOURCE" ]
+# Marker and stamp files hold one line: "<UTC time> <SSD PGDATA path>".
+read_state_file() {
+    STATE_TIME=""
+    STATE_SOURCE=""
+    [ -f "$1" ] && [ ! -L "$1" ] || return 1
+    read -r STATE_TIME STATE_SOURCE < "$1" || return 1
+    [ -n "$STATE_TIME" ] && [ -n "$STATE_SOURCE" ]
 }
+
+read_marker_source() {
+    read_state_file "$MARKER" || return 1
+    MARKER_TIME=$STATE_TIME
+    MARKER_SOURCE=$STATE_SOURCE
+}
+
+clear_sync_stamp() {
+    rm -f -- "$SYNC_STAMP" && sync -f "$STATE_DIR"
+}
+
+# ─── Shutdown sync ───
+# A unit with no start action whose stop runs the helper. At shutdown it stops
+# after $PG_UNIT (Before=) and before the SSD and PGDATA mounts
+# (RequiresMountsFor=). The helper refuses to copy while the cluster runs, so a
+# stop at any other time (a manual stop, the SSD volume going away) only logs.
+# /etc does not survive a firmware upgrade, so this runs after every verified
+# bind, which every boot reaches.
+write_sync_helper() {
+    cat <<'HELPER_EOF'
+#!/bin/bash
+# shutdown-sync.sh: installed by 08-postgresql-ssd-offload.sh. Runs as the stop
+# action of unifi-pg-ssd-sync.service at shutdown, after the apps cluster has
+# stopped and before the SSD unmounts. Copies the SSD PGDATA over the eMMC
+# PGDATA, so a firmware that upgrades the cluster at the next boot, before 08
+# runs, upgrades current data. Writes <cluster>.emmc-synced on success.
+# See docs/postgresql-ssd-offload.md.
+STATE_DIR="/data/unifi-pg-ssd"
+LOG_TAG="postgresql-ssd-sync"
+export PATH="${PATH:-/usr/bin:/bin}:/usr/sbin:/sbin"
+
+log() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') [$LOG_TAG] $1"
+    logger -t "$LOG_TAG" "$1"
+}
+
+skip() {
+    log "Not synced: $1 The eMMC copy keeps its older data."
+    exit 0
+}
+
+[ "$#" -eq 3 ] || skip "Expected <cluster> <PGDATA> <SSD PGDATA>."
+CLUSTER=$1
+PG_DATA=$2
+SSD_PG_DIR=$3
+MARKER="$STATE_DIR/$CLUSTER.ssd-active"
+STAMP="$STATE_DIR/$CLUSTER.emmc-synced"
+
+exec 9>/run/postgresql-ssd-offload.lock || skip "Cannot open the run lock."
+# 30 s lock + 250 s copy stays inside TimeoutStopSec=300.
+flock -w 30 9 || skip "Another database operation holds the lock."
+[ -f "$MARKER" ] && [ ! -L "$MARKER" ] || skip "No SSD authority marker for $CLUSTER."
+read -r _ source < "$MARKER" || skip "Cannot read $MARKER."
+[ "$source" = "$SSD_PG_DIR" ] || skip "The marker names '$source', not $SSD_PG_DIR."
+case "$(systemctl is-active "postgresql@$CLUSTER.service")" in
+    inactive|failed) ;;
+    *) skip "postgresql@$CLUSTER.service is still running." ;;
+esac
+[ ! -e "$SSD_PG_DIR/postmaster.pid" ] || skip "postmaster.pid is present: the cluster did not stop cleanly."
+[ -f "$SSD_PG_DIR/global/pg_control" ] || skip "The SSD copy has no global/pg_control."
+mountpoint -q "$PG_DATA" || skip "PGDATA is not mounted."
+[ "$(stat -c '%d:%i' "$PG_DATA")" = "$(stat -c '%d:%i' "$SSD_PG_DIR")" ] || skip "PGDATA is not bound to $SSD_PG_DIR."
+
+# The stamp goes first: from here the eMMC copy no longer equals the SSD copy.
+rm -f -- "$STAMP" && sync -f "$STATE_DIR" || skip "Cannot clear $STAMP."
+umount "$PG_DATA" || skip "Cannot unmount PGDATA."
+! mountpoint -q "$PG_DATA" || skip "PGDATA is still mounted."
+[ "$(stat -c %d "$PG_DATA")" != "$(stat -c %d "$SSD_PG_DIR")" ] || skip "PGDATA is on the SSD filesystem."
+[ -f "$PG_DATA/PG_VERSION" ] || skip "The eMMC PGDATA has no PG_VERSION."
+[ "$(cat "$PG_DATA/PG_VERSION")" = "$(cat "$SSD_PG_DIR/PG_VERSION")" ] || skip "The eMMC and SSD copies are different PostgreSQL versions."
+
+# Copy into a new directory, then swap it in, so the eMMC copy is never half
+# updated. A failure leaves the previous eMMC copy in place.
+need=$(du -sk "$SSD_PG_DIR" | cut -f1)
+avail=$(df -Pk "$(dirname "$PG_DATA")" | awk 'NR == 2 { print $4 }')
+[ -n "$need" ] && [ -n "$avail" ] && [ "$avail" -gt $((need + need / 10 + 65536)) ] || \
+    skip "Not enough eMMC space for a second copy (${need:-?} KiB needed, ${avail:-?} KiB free)."
+for old in "$PG_DATA".sync-*; do
+    [ -e "$old" ] && rm -rf -- "$old"
+done
+start=$SECONDS
+NEW_DATA="$PG_DATA.sync-new"
+OLD_DATA="$PG_DATA.sync-old"
+if ! mkdir "$NEW_DATA" || ! timeout --kill-after=10s 240s cp -a -- "$SSD_PG_DIR"/. "$NEW_DATA"/ || \
+   ! chown --reference="$SSD_PG_DIR" "$NEW_DATA" || ! chmod 0700 "$NEW_DATA" || ! sync -f "$NEW_DATA"; then
+    rm -rf -- "$NEW_DATA"
+    log "ERROR: Copy to the eMMC failed. The eMMC copy keeps its older data; the SSD copy is unchanged. No stamp written."
+    exit 0
+fi
+if ! mv -T "$PG_DATA" "$OLD_DATA"; then
+    rm -rf -- "$NEW_DATA"
+    log "ERROR: Cannot move the old eMMC copy aside. No stamp written."
+    exit 0
+fi
+if ! mv -T "$NEW_DATA" "$PG_DATA"; then
+    mv -T "$OLD_DATA" "$PG_DATA"
+    log "ERROR: Cannot swap in the new eMMC copy. The old copy is back in place. No stamp written."
+    exit 0
+fi
+rm -rf -- "$OLD_DATA"
+if ! sync -f "$(dirname "$PG_DATA")"; then
+    log "ERROR: Cannot persist the eMMC copy. No stamp written."
+    exit 0
+fi
+tmp=$(mktemp "$STAMP.tmp.XXXXXX") || { log "ERROR: Cannot create $STAMP."; exit 0; }
+if printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$SSD_PG_DIR" > "$tmp" && sync -f "$tmp" && \
+   mv -T "$tmp" "$STAMP" && sync -f "$STATE_DIR"; then
+    log "Synced $SSD_PG_DIR to the eMMC copy in $((SECONDS - start)) s."
+else
+    rm -f -- "$tmp"
+    log "ERROR: Cannot write $STAMP."
+fi
+exit 0
+HELPER_EOF
+}
+
+write_sync_unit() {
+    cat <<UNIT_EOF
+# Installed by 08-postgresql-ssd-offload.sh at every boot. Not enabled: 08 starts it.
+[Unit]
+Description=Copy the SSD apps PostgreSQL data to the eMMC at shutdown (08-postgresql-ssd-offload.sh)
+Before=$PG_UNIT
+RequiresMountsFor=$SSD_MOUNT $PG_DATA
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=$SYNC_HELPER $PG_CLUSTER $PG_DATA $SSD_PG_DIR
+TimeoutStopSec=300
+UNIT_EOF
+}
+
+install_sync_unit() {
+    local tmp
+    tmp=$(mktemp "$SYNC_HELPER.tmp.XXXXXX") || return 1
+    if ! write_sync_helper > "$tmp" || ! chmod 0700 "$tmp" || ! sync -f "$tmp" || ! mv -T "$tmp" "$SYNC_HELPER"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    # Stage outside /etc/systemd/system so a daemon-reload never sees a temp file.
+    tmp=$(mktemp /run/unifi-pg-ssd-sync.XXXXXX) || return 1
+    if ! write_sync_unit > "$tmp" || ! chmod 0644 "$tmp" || ! mv -f "$tmp" "$SYNC_UNIT_FILE"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    systemctl daemon-reload || return 1
+    systemctl start "$SYNC_UNIT" || return 1
+    systemctl is-active --quiet "$SYNC_UNIT"
+}
+
+# ─── PostgreSQL generation change ───
+# The firmware runs $PG_CLUSTER, but the marker names the older generation's
+# SSD copy. Continue only if the shutdown sync left a stamp for that copy: the
+# firmware then upgraded current data. Without it, the new cluster may hold the
+# eMMC data from before the offload; change nothing and keep the old SSD copy.
+HANDOVER=false
+if [ -n "$OLD_GEN" ]; then
+    OLD_CLUSTER="$OLD_GEN-apps"
+    OLD_MARKER="$STATE_DIR/$OLD_CLUSTER.ssd-active"
+    OLD_STAMP="$STATE_DIR/$OLD_CLUSTER.emmc-synced"
+    read_state_file "$OLD_MARKER" || fail "Invalid SSD authority marker $OLD_MARKER. Manual recovery required. No services changed."
+    OLD_SSD_DIR=$STATE_SOURCE
+    if ! read_state_file "$OLD_STAMP" || [ "$STATE_SOURCE" != "$OLD_SSD_DIR" ]; then
+        fail "UniFi OS moved the apps cluster from PostgreSQL $OLD_GEN to $PG_GEN, but the eMMC copy was not synced from the SSD at the last shutdown. $PG_CLUSTER may hold data from before the SSD offload. The current $OLD_CLUSTER data is kept on the SSD at $OLD_SSD_DIR, with its marker. No services changed. See docs/postgresql-ssd-offload.md, PostgreSQL generation change."
+    fi
+    HANDOVER=true
+    log "UniFi OS moved the apps cluster from PostgreSQL $OLD_GEN to $PG_GEN. The eMMC copy was synced from the SSD at shutdown ($STATE_TIME), so $PG_CLUSTER was built from current data."
+fi
 
 # ─── Already offloaded ───
 # Verify the bind and the marker, then exit before the database gate.
@@ -253,7 +486,10 @@ if mountpoint -q "$PG_DATA"; then
     read_marker_source || fail "PGDATA is mounted, but the authority marker is missing or invalid."
     [ "$MARKER_SOURCE" = "$SSD_PG_DIR" ] || fail "Marker identifies '$MARKER_SOURCE', expected $SSD_PG_DIR."
     bind_matches || fail "PGDATA is mounted from an unexpected source."
-    log "Verified SSD bind mount and authority marker. Nothing to do."
+    # PostgreSQL may be writing to the SSD: the eMMC copy is not current.
+    clear_sync_stamp || fail "Cannot clear $SYNC_STAMP."
+    install_sync_unit || fail "Verified SSD bind mount and authority marker, but cannot install $SYNC_UNIT. The eMMC copy will not be synced at shutdown."
+    log "Verified SSD bind mount and authority marker. Shutdown sync installed. Nothing else to do."
     exit 0
 fi
 
@@ -346,6 +582,29 @@ done
 
 SSD_PG_DIR="$SSD_MOUNT/postgresql-$PG_CLUSTER"
 log "SSD mount: $SSD_MOUNT"
+
+# ─── Retire the older generation's offload ───
+# Its SSD copy is superseded by $PG_CLUSTER, which the firmware built from
+# current data. Move it aside, never delete it, then retire its marker and
+# stamp. Interrupted halfway, the next run repeats the remaining steps.
+if [ "$HANDOVER" = true ]; then
+    [ "$OLD_SSD_DIR" = "$SSD_MOUNT/postgresql-$OLD_CLUSTER" ] || fail "The $OLD_CLUSTER marker names '$OLD_SSD_DIR', expected $SSD_MOUNT/postgresql-$OLD_CLUSTER. No services changed."
+    if mountpoint -q "/data/postgresql/$OLD_GEN/apps/data"; then
+        fail "/data/postgresql/$OLD_GEN/apps/data is still mounted. No services changed."
+    fi
+    STAMP_TS="$(date +%Y%m%d%H%M%S)-$$"
+    if [ -e "$OLD_SSD_DIR" ] || [ -L "$OLD_SSD_DIR" ]; then
+        SUPERSEDED_DIR="$OLD_SSD_DIR.superseded-$STAMP_TS"
+        mv -T "$OLD_SSD_DIR" "$SUPERSEDED_DIR" || fail "Cannot move $OLD_SSD_DIR aside. No services changed."
+        sync -f "$SSD_MOUNT" || fail "Cannot persist the move of $OLD_SSD_DIR. No services changed."
+        log "Moved the PostgreSQL $OLD_GEN SSD copy aside to $SUPERSEDED_DIR. Delete it after Network is verified on PostgreSQL $PG_GEN."
+    fi
+    RETIRED_DIR="$STATE_DIR/superseded-$OLD_CLUSTER-$STAMP_TS"
+    mkdir -p "$RETIRED_DIR" || fail "Cannot create $RETIRED_DIR. No services changed."
+    mv -- "$OLD_MARKER" "$OLD_STAMP" "$RETIRED_DIR"/ || fail "Cannot retire the $OLD_CLUSTER marker and stamp. No services changed."
+    sync -f "$STATE_DIR" || fail "Cannot persist the retired $OLD_CLUSTER marker. No services changed."
+    log "Retired the $OLD_CLUSTER authority marker to $RETIRED_DIR. Offloading $PG_CLUSTER."
+fi
 
 [ ! -L "$SSD_PG_DIR" ] || fail "SSD PGDATA must not be a symlink."
 if [ -e "$SSD_PG_DIR" ] && [ ! -d "$SSD_PG_DIR" ]; then
@@ -466,6 +725,8 @@ if [ "$SSD_AUTHORITATIVE" = false ]; then
 fi
 
 # ─── Start on the SSD ───
+# From the first write on the SSD, the eMMC copy is older again.
+clear_sync_stamp || fail "Cannot clear $SYNC_STAMP."
 systemctl start "$PG_UNIT" || fail "PostgreSQL start on SSD failed."
 if ! wait_pg || ! check_pg; then
     fail "PostgreSQL on SSD failed readiness or identity checks."
@@ -476,3 +737,5 @@ ALLOW_EMMC_RECOVERY=false
 STOPPING=false
 restart_apps || fail "Application restart failed. PostgreSQL stays on the SSD; start ${RESTART_UNITS} manually."
 log "PostgreSQL cluster $PG_CLUSTER started on SSD. Restarted: ${RESTART_UNITS:-none}."
+install_sync_unit || fail "Cannot install $SYNC_UNIT. PostgreSQL and the applications run on the SSD, but the eMMC copy will not be synced at shutdown."
+log "Shutdown sync installed: $SYNC_UNIT."
