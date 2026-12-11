@@ -75,6 +75,14 @@ At the next boot, the script removes the stamp before it starts PostgreSQL on th
 
 The sync exists for firmware that upgrades the apps cluster at boot, before the hook runs (see [PostgreSQL generation change](#postgresql-generation-change)). It also means Network starts on current data, not the offload snapshot, in the boot window before the bind. The copy adds shutdown time and eMMC writes: one full copy of PGDATA per clean shutdown.
 
+**Verified (2026-12-11, production UCG-Fiber on UniFi OS 6.1.11 with SSD, PGDATA 268M), to vet the design before release:**
+
+- On the bound gateway, 08 installed the unit without stopping any service. `systemctl show` reported `Before=postgresql@14-apps.service`, `After=` both mount units, `RequiresMountsFor=` both paths, and `TimeoutStopSec=5min`.
+- With Network and the cluster stopped, stopping the unit ran the helper. It unmounted PGDATA, copied 268M to the eMMC in 9 s, swapped it in and wrote the stamp. All 2062 files of the eMMC copy matched the SSD copy by md5, with the same owner and mode, and no `.sync-*` directory was left behind.
+- After the cluster and Network started on the eMMC copy, as at boot, 08 rebound the SSD copy, removed the stamp before PostgreSQL started, restarted Network and reinstalled the unit. Network was down for about 3 minutes in total.
+- The shutdown order follows from the firmware: `ubnt-systool fwupdate` reboots through `/sbin/reboot`, a symlink to `systemctl`. No upgrade hook stops PostgreSQL or unmounts the SSD outside systemd. A poweroff hook arms a hardware watchdog for 900 s, more than the helper's 300 s limit. The same gateway's 6.1.11 upgrade reboot stopped the cluster, then unmounted the PGDATA bind, then the SSD, in systemd's order.
+- Not exercised on hardware: the PostgreSQL 18 handover and load, because no firmware ships `18-apps`. CI covers them, including a run against real PostgreSQL 14 and 18.
+
 **Limit:** this is not a boot interlock. Firmware may start Network on eMMC before late binding. Lock contention exits without changing services; skipped hooks and power loss can likewise expose stale eMMC data. Do not clear authority merely to get the app running.
 
 ### Known costs
