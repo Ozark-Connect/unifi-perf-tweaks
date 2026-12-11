@@ -553,9 +553,16 @@ class RealPostgresTests(unittest.TestCase):
     pg_dump with the 18 client, pg_restore into a running 18 server. systemd stays stubbed.
     The fixture mirrors a real unifi-network: owner unifi_network_admin, own schemas, C.UTF-8."""
 
-    def pg(self, gen, *args, **kw):
-        return subprocess.run(['runuser', '-u', 'postgres', '--', f'/usr/lib/postgresql/{gen}/bin/{args[0]}', *args[1:]],
-                              check=True, capture_output=True, text=True, **kw)
+    def pg(self, gen, *args):
+        r = subprocess.run(['runuser', '-u', 'postgres', '--', f'/usr/lib/postgresql/{gen}/bin/{args[0]}', *args[1:]],
+                           capture_output=True, text=True, cwd='/')
+        if r.returncode != 0:
+            logs = ''.join(p.read_text() for p in Path('/tmp').glob('pgreal-*/*.log'))
+            self.fail(f'{args[0]} {" ".join(args[1:])} exited {r.returncode}\n{r.stdout}\n{r.stderr}\n{logs}')
+        return r
+
+    def start(self, gen, data, sock, port, log):
+        self.pg(gen, 'pg_ctl', '-D', str(data), '-w', '-l', str(log), '-o', f"-p {port} -k {sock} -c listen_addresses=''", 'start')
 
     def initdb(self, gen, data):
         data.mkdir(mode=0o700)
@@ -587,12 +594,13 @@ class RealPostgresTests(unittest.TestCase):
         g = Gateway(self, real_pg=True)
         work = Path(tempfile.mkdtemp(prefix='pgreal-'))
         work.chmod(0o755)
+        shutil.chown(work, 'postgres', 'postgres')    # fixture sockets and logs
         self.addCleanup(shutil.rmtree, work, True)
 
         # The SSD 14 copy: current data, cleanly stopped, as at the last shutdown.
         old = g.ssd / 'postgresql-14-apps'
         self.initdb('14', old)
-        self.pg('14', 'pg_ctl', '-D', str(old), '-w', '-o', f"-p 5498 -k {work} -c listen_addresses=''", 'start')
+        self.start('14', old, work, 5498, work / 'fixture14.log')
         self.populate('14', work, 5498, 'current')
         self.sql('14', work, 5498, 'unifi-network', "UPDATE config.settings SET v = 'current'")
         self.pg('14', 'pg_ctl', '-D', str(old), '-m', 'fast', '-w', 'stop')
@@ -602,7 +610,7 @@ class RealPostgresTests(unittest.TestCase):
         new = work / 'pg18'
         self.initdb('18', new)
         sock = Path('/var/run/postgresql')
-        self.pg('18', 'pg_ctl', '-D', str(new), '-w', '-o', f"-p 5434 -k {sock} -c listen_addresses=''", 'start')
+        self.start('18', new, sock, 5434, work / 'fixture18.log')
         self.addCleanup(lambda: self.pg('18', 'pg_ctl', '-D', str(new), '-m', 'immediate', '-w', 'stop'))
         self.populate('18', sock, 5434, 'stale')
 
