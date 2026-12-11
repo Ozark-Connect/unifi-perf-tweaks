@@ -1,7 +1,7 @@
 # postgresql-ssd-backup
 
 **Script:** [`scripts/09-postgresql-ssd-backup.sh`](../scripts/09-postgresql-ssd-backup.sh)
-**Compatibility:** UCG-Fiber/UCG-Max, PostgreSQL `14/apps`, port **5434**, database `unifi-network`.
+**Compatibility:** UCG-Fiber/UCG-Max, PostgreSQL `14/apps` or `18/apps`, port **5434**, database `unifi-network`.
 **Risk level:** Low - backup-only, does not modify the running database.
 **Depends on:** SSD mounted; `08` is not required while the database is on eMMC.
 
@@ -43,7 +43,7 @@ Private directories are mode `0700`, archives `0600`. Installer validation check
 
 Cluster queries are bounded to 15 seconds (plus a 2-second forced-termination grace). Database dumps wait at most 30 seconds for initial table locks and run at most 30 minutes; globals dumps run at most 5 minutes, each with a 10-second forced-termination grace. Timeouts return failure and retain previous archives. Choose a manual maintenance window for databases that exceed these limits.
 
-Dump/restore commands put `--cluster 14/apps` first so Debian's client wrapper selects PostgreSQL 14 even when newer clients are installed. Connections explicitly use the apps socket/port; `14/main` is never a fallback.
+Dump/restore commands put `--cluster <generation>/apps` first (`14/apps`, or `18/apps` on a firmware that defines `18-apps`) so Debian's client wrapper selects that generation's client even when other clients are installed. While 08 has a PostgreSQL generation change pending (a marker for the other generation exists), 09 fails without dumping, so the last backup of the current data is kept; see [PostgreSQL generation change](postgresql-ssd-offload.md#postgresql-generation-change). Connections explicitly use the apps socket/port; `14/main` is never a fallback.
 
 ## Installation and manual use
 
