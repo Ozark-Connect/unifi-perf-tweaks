@@ -252,16 +252,18 @@ mv -T "$NEW_DATA" "$PG_DATA"
 sync -f "$PG_DATA"
 rm -f "$STATE_DIR/$GEN-apps.ssd-active" "$STATE_DIR/$GEN-apps.emmc-synced"
 sync -f "$STATE_DIR"
-# The shutdown sync copies nothing without the marker; remove it anyway.
-systemctl stop unifi-pg-ssd-sync.service || true
-rm -f /etc/systemd/system/unifi-pg-ssd-sync.service "$STATE_DIR/shutdown-sync.sh"
-systemctl daemon-reload
 systemctl start postgresql@$GEN-apps.service
 runuser -u postgres -- psql -X -w -v ON_ERROR_STOP=1 -h /var/run/postgresql -p 5434 \
     -d unifi-network -Atc 'SELECT 1;'
 systemctl start unifi.service
 systemctl is-active --quiet postgresql@$GEN-apps.service
 systemctl is-active --quiet unifi.service
+# The shutdown sync copies nothing without the marker; remove it anyway. Release
+# the lock first: the unit's stop action waits up to 30 s for it.
+exec 9>&-
+systemctl stop unifi-pg-ssd-sync.service || true
+rm -f /etc/systemd/system/unifi-pg-ssd-sync.service "$STATE_DIR/shutdown-sync.sh"
+systemctl daemon-reload
 printf 'Reverted; previous eMMC data retained at %s. Verify Network UI and 14/main.\n' "$OLD_DATA"
 EOF
 ```
