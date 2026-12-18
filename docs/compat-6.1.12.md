@@ -1,6 +1,6 @@
 # UniFi OS 6.1.12 Compatibility Verification
 
-**Result: compatible on UCG-Fiber and UCG-Max.** Static checks of each model's own image, on 2026-12-18. Baseline: the 6.1.11 image of the same model.
+**Result: compatible on UCG-Fiber and UCG-Max.** Static checks of each model's own image, and a read-only live check on a production UCG-Fiber with SSD (08 + 09 + 15), on 2026-12-18. Baseline: the 6.1.11 image of the same model.
 
 6.1.12 is a fast follow to 6.1.11. Its release notes list the Identity Sync Service 1.8.12, "Improved device stability", and an Identity Firewall fix for One-Click VPN clients. The image matches: the identity stack moved, the kernel changed in two IPv6 tunnel functions, and every tweak dependency is unchanged. The 6.1.11 kernel fix (CVE-2026-139281 in the 6.1.11 release notes) is still in place: the kernel functions 6.1.11 changed, `nf_ct_frag6_gather` included, are code-identical to 6.1.11, and all 362 UCG-Fiber modules, `nf_nat.ko` included, are byte-identical to 6.1.11.
 
@@ -42,7 +42,17 @@ Their growth shifts the code after them, which accounts for the 615,877 differin
 
 581 packages, as in 6.1.11. 13 changed version: the identity stack (`ucs-agent` and `unifi-credential-server` 1.8.12, `unifi-directory` 2.7.11, `unifi-face-shared-lib`, `ulp-go`), `uos-agent` 6.1.16, `analytic-report-go`, the `ustd` rebuild, and Debian security updates (Samba libraries `libtalloc2`/`libtdb1`/`libwbclient0` deb13u3, `passwd`/`login.defs` 4.17.5). `postgresql-14`, `mongod`, `python3`, `systemd`, `syslog-ng` and `nginx` did not change. The unit set (416) is unchanged; only `ucs-agent.service` changed (adds `RestartPreventExitStatus = 78`). `/etc/cron.d` is identical to 6.1.11.
 
-No live check yet. No new reference `.ko`. Working files: `~/fw-6112-ucgf/` on the NAS.
+### Live check
+
+Read-only, on a production UCG-Fiber with SSD (08 + 09 + 15; 10 and SGMII+ not deployed there). It booted the build above at 10:31:23 UTC on 2026-12-18; the running build and kernel banner match the image. The deployed scripts are byte-identical to repo HEAD, `udm-boot` finished with status 0, and `ubnt-device-info model_short` returns `UCGF`. No hung task, workqueue lockup or other kernel warning this boot.
+
+| Tweak | Live (UCG-Fiber with SSD) |
+|---|---|
+| 08 PostgreSQL offload | ✓ The SSD copy was authoritative; the script bound `/data/postgresql/14/apps/data` to `/dev/md3[/postgresql-14-apps]`, started cluster `14-apps` (14.25) and restarted `unifi.service` at 10:36:40 UTC, then installed `unifi-pg-ssd-sync.service` (active) |
+| 09 PostgreSQL backup | ✓ At 10:36:47 UTC the script validated the cluster and both backup archives, and installed the helper and cron |
+| 15 fan | ✓ The upgrade reset the setpoints to stock (100/68/109/103). Script 15 applied 65/55/85/90 at 10:36:55 UTC with no `ERROR`; `ufcd` restarted at 10:36:56, after the write. `fan_ctrl_sm` maps = 4. PWM 55 after the restart, above the 38 floor |
+
+No new reference `.ko`. Working files: `~/fw-6112-ucgf/` on the NAS.
 
 ## UCG-Max
 
