@@ -87,6 +87,21 @@ static void rtnl_unlock(void);
 static unsigned long kallsyms_lookup_name(const char *name);
 static int call_usermodehelper(char *path, char **argv, char **envp, int wait)
 { (void)path; (void)argv; (void)envp; (void)wait; return 0; }
+struct device_node { int unused; };
+static struct { int machine_bad, node_missing, port_id, gets, puts; const char *media; } dt;
+static struct device_node dt_node;
+static int of_machine_is_compatible(const char *c) { return !dt.machine_bad && !strcmp(c, "qcom,ipq5332"); }
+static struct device_node *of_find_node_by_path(const char *p)
+{
+    assert(!strcmp(p, "/soc/ess-instance/ess-switch@3a000000/qcom,port_phyinfo/port@1"));
+    if (dt.node_missing) return NULL;
+    dt.gets++; return &dt_node;
+}
+static int of_property_read_u32(const struct device_node *np, const char *name, u32 *out)
+{ assert(np == &dt_node && !strcmp(name, "port_id")); *out = (u32)dt.port_id; return 0; }
+static int of_property_read_string(const struct device_node *np, const char *name, const char **out)
+{ assert(np == &dt_node && !strcmp(name, "media-type")); if (!dt.media) return -EINVAL; *out = dt.media; return 0; }
+static void of_node_put(struct device_node *np) { assert(np == &dt_node); dt.puts++; }
 '''
 
 SUFFIX = r'''
@@ -97,6 +112,7 @@ static struct {
     int mode, mac, force, bitmap, stopped, paused;
     int get_error, set_error, set_fail_at, set_calls, touched, pending, snapshots, calls, suppress_pending;
     int cas_race, no_phy, reading_pcs, peer_bit_change, exit_stock_request;
+    int mac_type, mux_calls, mux_error;
 } sim;
 
 static void observe_read(const char *s)
@@ -214,6 +230,16 @@ static void status_init(unsigned int a, unsigned int b)
 { assert(cfg_mutex->held); }
 static int io6(unsigned int a, unsigned int b, u32 *v)
 { assert(cfg_mutex->held); *v = 1u << 7; return 0; }
+static int mux_set(unsigned int dev, unsigned int port, unsigned int m0, unsigned int m1, unsigned int m2)
+{
+    unsigned int m = UNIPHY_INDEX == 0 ? m0 : UNIPHY_INDEX == 1 ? m1 : m2;
+    assert(cfg_mutex->held && sim.stopped && sim.paused && rtnl_held && port == SSDK_PORT_ID);
+    assert(m == (unsigned int)sim.mac);
+    sim.mux_calls++; sim.mac_type = m == 0xc ? 2 : 1;
+    return sim.mux_error;
+}
+static unsigned int mac_type_get_fake(unsigned int dev, unsigned int port)
+{ assert(port == SSDK_PORT_ID); return (unsigned int)sim.mac_type; }
 static unsigned long kallsyms_lookup_name(const char *s)
 {
 #define MAP(n,f) if (!strcmp(s,n)) return (unsigned long)(f)
@@ -246,6 +272,8 @@ static unsigned long kallsyms_lookup_name(const char *s)
     MAP("qca_phy_mib_work_task", mib_task);
     MAP("qca_mac_sw_sync_work_task", sync_task);
     MAP("ssdk_phy_priv_data_get", get_priv);
+    MAP("adpt_hppe_port_mux_mac_type_set", mux_set);
+    MAP("qca_hppe_port_mac_type_get", mac_type_get_fake);
     return 0;
 #undef MAP
 }
@@ -257,7 +285,8 @@ static void setup(void)
     for (int i = 0; i < 7; i++) { phys[i].drv = &driver; phys[i].lock.held = 0; }
     ((struct delayed_work *)(private_data + PRIV_SYNC_WORK))->work.func = sync_task;
     ((struct delayed_work *)(private_data + PRIV_MIB_WORK))->work.func = mib_task;
-    sim.mode = 0xe; sim.mac = 0x14; sim.bitmap = 0x7f;
+    sim.mode = 0xe; sim.mac = 0x14; sim.bitmap = 0x7f; sim.mac_type = 1;
+    memset(&dt, 0, sizeof(dt)); dt.port_id = SSDK_PORT_ID; dt.media = "sfp";
     *(unsigned int *)(private_data + SPEED_CACHE_BASE + (SSDK_PORT_ID - 1) * PORT_STRIDE) = 1000;
     *(unsigned int *)(private_data + DUPLEX_CACHE_BASE + (SSDK_PORT_ID - 1) * PORT_STRIDE) = 1;
 }
@@ -292,18 +321,36 @@ int main(int argc, char **argv)
         if (!strcmp(name, "failure_peer_bit")) { sim.peer_bit_change = 1; expected &= ~peer_bit; }
     }
     if (!strcmp(name, "publication")) publish_probe = 1;
+    bool dt_reject = !strncmp(name, "dt_", 3);
+    if (!strcmp(name, "dt_machine")) dt.machine_bad = 1;
+    if (!strcmp(name, "dt_missing")) dt.node_missing = 1;
+    if (!strcmp(name, "dt_port")) dt.port_id = SSDK_PORT_ID + 3;
+    if (!strcmp(name, "dt_media")) dt.media = "copper";
+    if (!strcmp(name, "dt_no_media")) dt.media = NULL;
+    if (!strcmp(name, "mux_error")) sim.mux_error = -1;
     int ret = force_sgmiiplus_init();
-    if (!strcmp(name, "no_phy") || !strcmp(name, "bad_driver")) {
+    if (dt_reject) {
+        /* Wrong board or topology: refused before any lookup, lock or write. */
+        assert(ret == -ENODEV && !sim.touched && !sim.snapshots && !sim.set_calls && !sim.mux_calls);
+        assert(!sim.stopped && !sim.paused && !rtnl_held && sim.bitmap == 0x7f && sim.mac_type == 1);
+        assert(dt.gets == dt.puts);
+    } else if (!strcmp(name, "no_phy") || !strcmp(name, "bad_driver")) {
         assert(ret == -ENODEV && !sim.touched && !sim.snapshots); cleaned_up(expected, false);
     } else if (!strcmp(name, "get_failure") || !strcmp(name, "bad_pair") || foreign) {
         int want = !strcmp(name, "get_failure") ? -EIO : -EBUSY;
         assert(ret == want && !sim.touched && !sim.set_calls); cleaned_up(expected, foreign);
     } else if (sim.set_error) {
         assert(ret == -7 && sim.mac == 0xf && sim.force == 1 && sim.set_calls == 2);
+        assert(!sim.mux_calls && sim.mac_type == 1);
         cleaned_up(expected, false);
         if (!strcmp(name, "abort_suppressed")) assert(abort_warnings == 0 && sim.calls == 1);
     } else {
         assert(ret == 0 && sim.snapshots == 1);
+#ifdef SGMII_SET_MUX
+        assert(sim.mux_calls == 1 && sim.mac_type == 2 && dt.gets == 1 && dt.puts == 1);
+#else
+        assert(!sim.mux_calls);
+#endif
         if (!strcmp(name, "snapshot_after_drain"))
             assert(orig_port_mode == 4 && orig_mac_mode == 0xf && orig_force == 1);
         if (hold) {
@@ -349,6 +396,13 @@ int main(int argc, char **argv)
         else assert(sim.mode == expected_mode && sim.mac == expected_mac && sim.force == expected_force);
         if (!strcmp(name, "exit_stock_request")) assert(sim.calls == before_calls + 1 && !sim.exit_stock_request);
         if (!strcmp(name, "exit_mode_failure")) assert(sim.set_calls == before_set_calls + 1);
+#ifdef SGMII_SET_MUX
+        /* The mux follows a restored mode; a preserved stock decision is left alone. */
+        if (changed || missing || unreadable) assert(sim.mux_calls == 1 && sim.mac_type == 2);
+        else assert(sim.mux_calls == 2 && sim.mac_type == (sim.mac == 0xc ? 2 : 1));
+#else
+        assert(!sim.mux_calls);
+#endif
     }
     puts(name); return 0;
 }
@@ -360,7 +414,8 @@ class ModuleTestCases:
     @classmethod
     def setUpClass(cls):
         source = Path(os.environ.get("MODULE_SOURCE", SOURCE)).read_text()
-        wrapper = (ROOT / f"modules/force-uniphy{cls.index}-sgmiiplus/force_uniphy{cls.index}_sgmiiplus.c").read_text()
+        wrapper_path = getattr(cls, "wrapper", f"force-uniphy{cls.index}-sgmiiplus/force_uniphy{cls.index}_sgmiiplus.c")
+        wrapper = (ROOT / "modules" / wrapper_path).read_text()
         source = re.sub(r"^#include[^\n]*", "", wrapper + source, flags=re.M)
         cls.temp = tempfile.TemporaryDirectory(prefix="pr14-module-")
         cls.addClassCleanup(cls.temp.cleanup)
@@ -422,6 +477,19 @@ class Eth6ModuleTests(ModuleTestCases, unittest.TestCase):
 
 class Eth5ModuleTests(ModuleTestCases, unittest.TestCase):
     index, port = 2, 6
+
+
+class Udr7ModuleTests(ModuleTestCases, unittest.TestCase):
+    """UDR7 eth4: SSDK port 2 on uniphy1, with the port mux and DT topology check."""
+    index, port = 1, 2
+    wrapper = "force-uniphy1-sgmiiplus-udr7/force_uniphy1_sgmiiplus_udr7.c"
+
+    def test_mux_error_is_reported_not_fatal(self): self.scenario("mux_error", 0)
+    def test_refuses_other_machine(self): self.scenario("dt_machine", 0)
+    def test_refuses_missing_sfp_node(self): self.scenario("dt_missing", 0)
+    def test_refuses_other_port_id(self): self.scenario("dt_port", 0)
+    def test_refuses_non_sfp_media(self): self.scenario("dt_media", 0)
+    def test_refuses_missing_media_type(self): self.scenario("dt_no_media", 0)
 
 
 if __name__ == "__main__":
