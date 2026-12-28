@@ -1,6 +1,6 @@
 # UniFi OS 6.2.6 Compatibility Verification
 
-**Result: compatible on UCG-Fiber and UCG-Max. 08 needs the version that waits for the PostgreSQL 18 upgrade.** Static checks of each model's own image on 2026-12-28, and a container rehearsal of the PostgreSQL upgrade. No live check yet. Baseline: the 6.1.12 image of the same model.
+**Result: compatible on UCG-Fiber and UCG-Max. 08 needs the version that waits for the PostgreSQL 18 upgrade.** Static checks of each model's own image on 2026-12-28, a container rehearsal of the PostgreSQL upgrade, and a read-only live check of a production UCG-Fiber with SSD (08 + 09 + 15) through the upgrade from 6.1.12. Baseline: the 6.1.12 image of the same model.
 
 6.2.6 is the first 6.2.x image checked, and **the first firmware that moves the apps cluster to PostgreSQL 18**. See [PostgreSQL 14 to 18](#postgresql-14-to-18) before upgrading a gateway that runs 08.
 
@@ -18,7 +18,7 @@
 | 08 + 09 PostgreSQL | ✓ With the 08 that waits for the upgrade. `18-apps` has the layout 08 and 09 expect (18 / apps / `/data/postgresql/18/apps` / 5434) | ✓ Same files |
 | `mongodb-ssd-decommission.sh` | ✓ Dependencies unchanged (`unifi-mongodb.service`, port 5434) | ✓ Same |
 | 10 journald | ✓ `journald.conf` and `syslog-ng/` identical to 6.1.12 | ✓ Same |
-| 15 fan | ✓ `ufcd.service` identical; `ufcd` and `sdb_client.so` `.text` identical. `ustd` 6.2.2 changed `uhwd`, `config.so` and `hdl.so`: the first live round confirms the setpoints stay tuned | ✓ Same files |
+| 15 fan | ✓ `ufcd.service` identical; `ufcd` and `sdb_client.so` `.text` identical. `ustd` 6.2.2 changed `uhwd`, `config.so` and `hdl.so`: script 15 works live (below) | ✓ Same files |
 
 ## PostgreSQL 14 to 18
 
@@ -36,6 +36,18 @@
 | Second boot, all four | ✓ SSD 18 copy bound, shutdown sync ran on 18, backups valid |
 
 The rehearsal keeps `/etc/postgresql/14` across the upgrade, as a production UCG-Fiber does. `pg_upgrade` needs it: the 14 config names `hba_file` there.
+
+### Live check
+
+2026-12-28, production UCG-Fiber with SSD, 6.1.12 to 6.2.6. 10 and SGMII+ are not deployed there.
+
+| Tweak | Live |
+|---|---|
+| 08 | ✓ The shutdown sync wrote the stamp before the reboot. 08 waited 75 s for the upgrade, took the handover path, and bound `18-apps` from the SSD (249 MB). PostgreSQL 18.7, `unifi-network` 208 MB (210 MB on 14). `unifi`, the shutdown sync unit and `udm-boot` active, no failed units |
+| 09 | ✓ Current cluster and both archives validated, cron installed. Both archives are still from PostgreSQL 14: no backup of 18 had run yet |
+| 15 | ✓ `BEFORE` stock, `AFTER` tuned (65/55/85/90), `ufcd` restarted after the write, 4 `fan_ctrl_sm` maps. Actuator: CPU 77.6 °C, PWM 89 against the 38 floor |
+
+**Network starts later on the first boot after a firmware change.** `unifi.service` is ordered after `ubnt-dpkg-restore.service`, which reinstalls the console's applications. 08 had the SSD bound 2 min 47 s after boot, then waited 3 min 37 s in `systemctl start unifi.service` for that reinstall. 09 and 15 ran after it. This is firmware ordering, with or without the tweak.
 
 ## Kernel and modules
 
