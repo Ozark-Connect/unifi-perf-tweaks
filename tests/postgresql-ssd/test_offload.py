@@ -51,6 +51,8 @@ if name == 'systemctl':
         st = units.get(unit, 'inactive')
         if not quiet: print(st)
         sys.exit(0 if st == 'active' else 3)
+    if verb == 'is-failed':
+        sys.exit(0 if units.get(unit) == 'failed' else 1)
     if verb == 'start':
         event('start ' + unit)
         if unit.startswith('postgresql@'):
@@ -138,6 +140,13 @@ if name == 'sleep':
         import subprocess
         subprocess.run(['mount', '--move', s.pop('ssd_parked'), str(root / 'volume1')], check=True)
         save()
+    # The firmware's upgrade oneshot ends during 08's wait: .configured, then the cluster starts.
+    outcome = s.pop('upgrade_ends', None)
+    if outcome == 'done':
+        (root / 'data/postgresql/18/apps/.configured').touch()
+        s['units']['postgresql@18-apps.service'] = 'active'; save()
+    elif outcome:
+        s['units']['postgresql-cluster-18-apps-upgrade.service'] = outcome; save()
     sys.exit(0)
 if name in ('chown', 'stat'):
     # The test host has no postgres user: map it to root, both ways.
@@ -576,6 +585,56 @@ class OffloadTests(unittest.TestCase):
         r = g.offload()
         self.assertEqual(r.returncode, 1)
         self.assertIn('downgrade', r.stdout)
+
+    def upgrade_running(self, g, synced, **kw):
+        """udm-boot runs 08 while the firmware still upgrades 14-apps to 18-apps."""
+        self.upgraded_to_18(g, synced=synced)
+        (g.cluster_dir('18') / '.configured').unlink()
+        s = g.state()
+        s['units'].pop('postgresql@18-apps.service')
+        s.update(kw)
+        g.save(s)
+
+    def test_handover_waits_for_an_upgrade_that_is_still_running(self):
+        g = Gateway(self)
+        self.upgrade_running(g, synced=True, upgrade_ends='done')
+        r = g.offload()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('Waiting for UniFi OS to upgrade the apps cluster', r.stdout)
+        self.assertTrue(g.mounted(g.pgdata('18')))
+        self.assertTrue((g.state_dir() / '18-apps.ssd-active').exists())
+        self.assertFalse((g.state_dir() / '14-apps.ssd-active').exists())
+
+    def test_heal_waits_for_an_upgrade_that_is_still_running(self):
+        g = Gateway(self)
+        self.upgrade_running(g, synced=False, upgrade_ends='done')
+        r = g.offload()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('Loaded the PostgreSQL 14 SSD copy into 18-apps', r.stdout)
+        self.assertEqual((g.ssd / 'postgresql-18-apps' / 'base.dat').read_text(), 'v2\n')
+
+    def test_failed_upgrade_keeps_the_marker_and_changes_nothing(self):
+        g = Gateway(self)
+        self.upgrade_running(g, synced=True, upgrade_ends='failed')
+        r = g.offload()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('postgresql-cluster-18-apps-upgrade.service failed', r.stdout)
+        self.assertTrue((g.state_dir() / '14-apps.ssd-active').exists())
+        self.assertTrue((g.state_dir() / '14-apps.emmc-synced').exists())
+        self.assertTrue((g.ssd / 'postgresql-14-apps' / 'base.dat').exists())
+        self.assertFalse(g.mounted(g.pgdata('18')))
+        self.assertEqual(g.state()['units'].get('unifi.service'), 'active')
+
+    def test_upgrade_that_never_ends_times_out_and_changes_nothing(self):
+        g = Gateway(self)
+        self.upgrade_running(g, synced=True)
+        script = g.scripts / OFFLOAD.name
+        script.write_text(re.sub(r'(?m)^UPGRADE_WAIT=\d+', 'UPGRADE_WAIT=1', script.read_text()))
+        r = g.offload()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('18-apps is not ready after 1s', r.stdout)
+        self.assertTrue((g.state_dir() / '14-apps.ssd-active').exists())
+        self.assertFalse(g.mounted(g.pgdata('18')))
 
     def test_fresh_18_gateway_offloads_without_a_handover(self):
         g = Gateway(self)

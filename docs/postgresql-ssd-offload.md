@@ -177,7 +177,7 @@ Boot hooks must be **executable**. A non-executable `.sh` may be sourced by the 
 
 ### PostgreSQL generation change
 
-Network 11.1.65 and later prepare a PostgreSQL 18 apps cluster, `18-apps`, next to `14-apps`. UniFi OS ships `/etc/default/postgresql/<generation>-apps` only for the generation it runs; no firmware ships `18-apps` yet. When UniFi OS last moved a cluster to a new PostgreSQL version (`main`, 9.6 to 14), it ran `pg_upgrade` from a oneshot unit at boot, before the cluster started, then deleted the old data. If the apps move works the same way, it runs before this hook and reads the eMMC copy. Without the [shutdown sync](#shutdown-sync), that copy is the offload snapshot, and Network would come up on old data with no warning.
+Network 11.1.65 and later prepare a PostgreSQL 18 apps cluster, `18-apps`, next to `14-apps`. UniFi OS ships `/etc/default/postgresql/<generation>-apps` only for the generation it runs. **UniFi OS 6.2.6 is the first firmware we checked that ships `18-apps`.** Its `postgresql-cluster-18-apps-upgrade.service` runs `/sbin/pg-cluster-upgrade` at boot: `pg_upgrade` from `/data/postgresql/14/apps` in copy mode, then it deletes the 14 data. The SSD is not bound at that point, so it reads the eMMC copy. Without the [shutdown sync](#shutdown-sync), that copy is the offload snapshot, and Network would come up on old data with no warning.
 
 The scripts accept `14-apps` or `18-apps`, whichever the firmware defines; both at once is an error. The marker and the firmware's generation decide:
 
@@ -188,6 +188,8 @@ The scripts accept `14-apps` or `18-apps`, whichever the firmware defines; both 
 | `14-apps.ssd-active` | `18-apps` | absent, SSD 14 copy is a PostgreSQL 14 data directory | `18-apps` may hold the offload snapshot. Load the current data into it (below), then hand over, as above. |
 | `14-apps.ssd-active` | `18-apps` | absent, SSD 14 copy damaged (files, but no `global/pg_control` or a wrong `PG_VERSION`) | Log an error, change nothing. The SSD 14 copy and its marker stay. `09` pauses backups. |
 | `18-apps.ssd-active` | `14-apps` | any | Downgrade. Log an error, change nothing. |
+
+`unifi.service` pulls the upgrade in after `unifi-core`, later than `udm-boot` starts. So when the marker names an older generation and `/data/postgresql/18/apps/.configured` does not exist yet, 08 waits for the upgrade, up to 30 minutes. Hooks numbered after 08 wait too, on that one boot. If the upgrade unit fails, UniFi OS goes back to PostgreSQL 14 on the eMMC copy and tries again at the next boot; 08 logs an error and keeps the marker and the SSD copy.
 
 08 reads the SSD 14 copy only after the SSD is mounted, and checks first that the marker names the copy on that SSD and that the old PGDATA is not mounted. With no SSD after the 60 s wait, it logs a warning, changes nothing and keeps the marker; the next run retries.
 
@@ -204,7 +206,7 @@ The upgrade may also come from the Network app package rather than UniFi OS: Pro
 
 Network runs on the `18-apps` snapshot from boot until the load, so writes in that window are replaced. A load that fails (for example, a role the dump needs is missing in `18-apps`) needs a person: restore manually (see [Manual backup](#manual-backup), with `--cluster 18/apps`), then archive `14-apps.ssd-active` outside `/data/unifi-pg-ssd/` and run `08`. Delete the `.superseded-` copy and the heal directory only after Network is verified on PostgreSQL 18.
 
-This is anticipatory: the move is not in any firmware we have checked. Each compat round checks for `/etc/default/postgresql/18-apps`, a `postgresql-18` package and a new upgrade unit, and reads that unit against this design.
+**Verified (2026-12-28, not yet on a gateway).** A container ran real systemd, PostgreSQL 14 and 18, 08 and 09, with the cluster scripts, units and definitions of the 6.1.12 and 6.2.6 images. Offload on 14, shutdown, switch to the 6.2.6 files, two boots. With a stamp: handover to 18 on the SSD, every row kept. Without one (container killed): the SSD 14 copy loaded into 18, then handover. Both passed with 08 started before the upgrade ended, and on the second boot 08 bound the SSD 18 copy again. See [compat-6.2.6.md](compat-6.2.6.md).
 
 ## Reverting
 
