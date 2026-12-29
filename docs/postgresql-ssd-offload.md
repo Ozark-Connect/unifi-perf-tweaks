@@ -144,6 +144,8 @@ The script logs to stdout and to syslog with tag `postgresql-ssd-offload` (`jour
 
 ## Verification
 
+On UniFi OS 6.2.6 and later, use `18` in place of `14` in these commands.
+
 ```bash
 # Bind mount is active and comes from the SSD
 findmnt /data/postgresql/14/apps/data
@@ -207,6 +209,42 @@ The upgrade may also come from the Network app package rather than UniFi OS: Pro
 Network runs on the `18-apps` snapshot from boot until the load, so writes in that window are replaced. A load that fails (for example, a role the dump needs is missing in `18-apps`) needs a person: restore manually (see [Manual backup](#manual-backup), with `--cluster 18/apps`), then archive `14-apps.ssd-active` outside `/data/unifi-pg-ssd/` and run `08`. Delete the `.superseded-` copy and the heal directory only after Network is verified on PostgreSQL 18.
 
 **Verified (2026-12-28), on a production UCG-Fiber and in a container.** The gateway upgraded from 6.1.12 to 6.2.6 with a stamp: 08 waited for the upgrade and handed over to 18 on the SSD. A load without a stamp ran only in the container. The container ran real systemd, PostgreSQL 14 and 18, 08 and 09, with the cluster scripts, units and definitions of the 6.1.12 and 6.2.6 images. Offload on 14, shutdown, switch to the 6.2.6 files, two boots. With a stamp: handover to 18 on the SSD, every row kept. Without one (container killed): the SSD 14 copy loaded into 18, then handover. Both passed with 08 started before the upgrade ended, and on the second boot 08 bound the SSD 18 copy again. See [compat-6.2.6.md](compat-6.2.6.md).
+
+### Upgraded to 6.2.6 with an older 08
+
+**Before the upgrade,** check the installed script. `0` means it is too old: replace it first.
+
+```bash
+grep -c UPGRADE_WAIT /data/on_boot.d/08-postgresql-ssd-offload.sh
+```
+
+What an older 08 does on the first boot of 6.2.6:
+
+| Installed 08 | Network after the upgrade | Database |
+|---|---|---|
+| 2026-12-12 (`bcfabb7`) | Current data, if the shutdown sync wrote its stamp | On the eMMC, `09` fails |
+| 2026-10-06 (`757823e`), no shutdown sync | **Old data, from the day of the offload** | On the eMMC, `09` fails |
+
+**It is easy to miss.** The 2026-12-12 version logs `cluster 18-apps is not initialized` and exits 0. `systemctl --failed` can be empty. Check the mount instead:
+
+```bash
+findmnt /data/postgresql/18/apps/data             # no output: the database is on the eMMC
+ls /data/unifi-pg-ssd/14-apps.emmc-synced         # the stamp: present, the upgrade read current data
+journalctl -b -t postgresql-ssd-offload
+```
+
+**To fix it,** install the current 08 and 09 and run them. Network stops for about a minute, longer without a stamp.
+
+```bash
+scp scripts/08-postgresql-ssd-offload.sh scripts/09-postgresql-ssd-backup.sh root@<gateway-ip>:/data/on_boot.d/
+ssh root@<gateway-ip> 'chmod 0700 /data/on_boot.d/0[89]-postgresql-ssd-*.sh'
+ssh root@<gateway-ip> '/data/on_boot.d/08-postgresql-ssd-offload.sh && /data/on_boot.d/09-postgresql-ssd-backup.sh'
+```
+
+- **With the stamp:** 08 moves `18-apps` to the SSD as it is. Changes made since the upgrade stay.
+- **Without the stamp:** 08 loads the SSD 14 copy into `18-apps`. **Changes made since the upgrade are replaced**, and stay only in `pre-heal-18-apps.dump`. Run it soon, and do not delete the SSD 14 copy or `14-apps.ssd-active` first.
+
+With Network Optimizer, update it to v2.12.12 or later, then press Redeploy (or Update) on the PostgreSQL on SSD card.
 
 ## Reverting
 

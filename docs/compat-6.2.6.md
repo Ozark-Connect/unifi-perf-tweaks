@@ -25,7 +25,7 @@
 - `/etc/default/postgresql/14-apps` and `14-main` are gone; `18-apps` and `18-main` replace them. `postgresql-18` 18.7 is new. The 14 binaries stay (14.25, identical).
 - `/sbin/pg-cluster-upgrade` upgrades `main`, then `apps`, once per boot. It stops the 14 cluster, runs `pg_upgrade` in copy mode, writes `.configured`, then deletes the 14 data. If it fails, it goes back to 14 and tries again at the next boot.
 - It reads the **eMMC** copy, because it runs before 08 binds the SSD. The [shutdown sync](postgresql-ssd-offload.md#shutdown-sync) keeps that copy current.
-- `unifi.service` pulls in the apps upgrade, after `unifi-core`. `udm-boot` starts earlier. **08 before this round found no initialized `18-apps` cluster and exited**: Network stayed on the eMMC with 09 paused until the next run of 08. No data was lost if the shutdown sync had run. Without it, the next boot replaced what Network wrote in between (kept in `pre-heal-18-apps.dump`). 08 now waits for the upgrade.
+- `unifi.service` pulls in the apps upgrade, after `unifi-core`. `udm-boot` starts earlier. **08 before this round found no initialized `18-apps` cluster and exited**: Network stayed on the eMMC with 09 paused until the next run of 08. No data was lost if the shutdown sync had run. Without it, the next boot replaced what Network wrote in between (kept in `pre-heal-18-apps.dump`). 08 now waits for the upgrade. To find and fix a gateway in that state, see [Upgraded to 6.2.6 with an older 08](postgresql-ssd-offload.md#upgraded-to-626-with-an-older-08).
 
 | Rehearsal (6.2.6 scripts and units, real PostgreSQL 14 and 18) | Result |
 |---|---|
@@ -48,6 +48,17 @@ The rehearsal keeps `/etc/postgresql/14` across the upgrade, as a production UCG
 | 15 | ✓ `BEFORE` stock, `AFTER` tuned (65/55/85/90), `ufcd` restarted after the write, 4 `fan_ctrl_sm` maps. Actuator: CPU 77.6 °C, PWM 89 against the 38 floor |
 
 **Network starts later on the first boot after a firmware change.** `unifi.service` is ordered after `ubnt-dpkg-restore.service`, which reinstalls the console's applications. 08 had the SSD bound 2 min 47 s after boot, then waited 3 min 37 s in `systemctl start unifi.service` for that reinstall. 09 and 15 ran after it. This is firmware ordering, with or without the tweak.
+
+### Contributor report
+
+2026-12-29, UCG-Fiber with SSD, 6.1.11 to 6.2.6, with the 2026-12-12 scripts (`bcfabb7`) installed. Reported to us, not captured by us.
+
+| Tweak | Reported |
+|---|---|
+| 08, 2026-12-12 | ✗ The shutdown sync wrote the stamp. 08 then ran 85 s after boot, before the apps upgrade (138 to 176 s), and exited 0 with `cluster 18-apps is not initialized`. Network ran from the eMMC |
+| 09 | ✗ Preflight failed on that boot, so `udm-boot` exited 123. `systemctl --failed` did not list it |
+| 08, current (`c6dd88b`), run by hand | ✓ Found the stamp and moved 18 to the SSD, Network down about 54 s. A PostgreSQL 18 backup ran after it. Not yet tested there: a reboot, and a detailed data compare |
+| SGMII+, hold mode | ✓ 2.5G after about 95 s, PPPoE up at 116 s, no oops |
 
 ## Kernel and modules
 
