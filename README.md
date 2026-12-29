@@ -54,12 +54,12 @@ If you're not comfortable SSH-ing into your gateway and recovering from a bad bo
 
 | Model | Newest verified | How |
 |---|---|---|
-| UCG-Fiber | [6.2.6](docs/compat-6.2.6.md) | Live |
-| UCG-Max | [6.2.6](docs/compat-6.2.6.md) | Firmware image |
+| UCG-Fiber | [6.2.7](docs/compat-6.2.7.md) | Firmware image (live on [6.2.6](docs/compat-6.2.6.md)) |
+| UCG-Max | [6.2.7](docs/compat-6.2.7.md) | Firmware image |
 | UXG-Fiber | [6.1.13](docs/compat-6.1.13.md) | Firmware image (live on [6.1.11](docs/compat-6.1.11.md)) |
 | UXG-Max | [6.1.13](docs/compat-6.1.13.md) | Firmware image |
 
-**If you run `08`, update it before you upgrade to UniFi OS 6.2.6**, which moves the Network app to PostgreSQL 18. Versions of `08` from before 2026-12-28 leave the database on the eMMC after that upgrade, with no failed unit to show it. Already upgraded? See [Upgraded to 6.2.6 with an older 08](docs/postgresql-ssd-offload.md#upgraded-to-626-with-an-older-08). Every earlier version is in [docs/firmware-compatibility.md](docs/firmware-compatibility.md).
+**If you run `08`, update it before you upgrade to UniFi OS 6.2.6 or later**, which moves the Network app to PostgreSQL 18. Versions of `08` from before 2026-12-28 leave the database on the eMMC after that upgrade, with no failed unit to show it. Already upgraded? See [Upgraded to 6.2.6 with an older 08](docs/postgresql-ssd-offload.md#upgraded-to-626-with-an-older-08). Every earlier version is in [docs/firmware-compatibility.md](docs/firmware-compatibility.md).
 
 If you're running a different model (UDM-Pro, UDM-SE, UCG-Ultra, etc.), **you need to verify before deploying:**
 

@@ -8,6 +8,7 @@ Newest first. Each version links to its full result.
 
 | UniFi OS | UCG-Fiber | UCG-Max | UXG-Fiber | UXG-Max | Notes |
 |---|---|---|---|---|---|
+| [6.2.7](compat-6.2.7.md) | Static | Static | - | - | From 6.1.x or earlier, this upgrade also moves to PostgreSQL 18: **update `08` first** |
 | [6.2.6](compat-6.2.6.md) | Live: 08, 09, 15 | Static | - | - | First release with PostgreSQL 18. **Update `08` before you upgrade to it** |
 | [6.1.13](compat-6.1.13.md) | - | - | Static | Static | |
 | [6.1.12](compat-6.1.12.md) | Live: 08, 09, 15 | Static | - | - | |
