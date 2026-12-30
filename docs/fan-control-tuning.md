@@ -1,7 +1,7 @@
 # fan-control-tuning
 
 **Script:** [`scripts/15-fan-control-tuning.sh`](../scripts/15-fan-control-tuning.sh)
-**Compatibility:** Any UCG model with `uhwd`/`ufcd` + SDB fan control (UCG-Fiber, UCG-Max, others with PID-controlled fans)
+**Compatibility:** Any UCG model with `uhwd`/`ufcd` + SDB fan control (UCG-Fiber, UCG-Max, others with PID-controlled fans), and the [UniFi Express 7](#unifi-express-7-ux7)
 **Risk level:** Low - uses the official SDB API, non-persistent (resets when the fan daemon restarts)
 
 ## Problem
@@ -47,6 +47,37 @@ Writing `config.fan` to SDB never triggers a re-read on its own, so the **owning
 Confirmed on a UXG-Fiber running 6.0.5: with the CPU setpoint at 45 °C against a 58 °C CPU, the fan stayed pinned at its 15% floor (pwm 38) through a `uhwd` restart. Restarting `ufcd` instead ramped it immediately — pwm 38 → 82 → 127 → 195 → 204, and 1,927 → 7,021 rpm — then settled back to the floor once temperatures dropped below the tuned setpoints.
 
 The script detects the owner at runtime with `systemctl cat ufcd.service`, so one script covers both generations.
+
+## UniFi Express 7 (UX7)
+
+Checked on UniFi OS 6.2.7 (`UXMAX.ipq5322.v6.2.7.52992db.261229.1841`) by running the image's own `usdbd`, `uhwd`, and fan state machine against simulated sensors. Not yet run on a UX7.
+
+The UX7 has two fan modes, and stock starts in the one that stops the fan:
+
+| Mode | CPU below 85C | CPU 85-105C | CPU above 105C |
+|---|---|---|---|
+| `table` (stock default) | **0%, fan off** | 11% | 0% |
+| `pid`, stock setpoints (CPU 97) | 11% | 11%, then ramps above 97C | Ramps |
+| `pid`, this script (CPU 65) | 11%, ramps above 65C | Ramps | Ramps |
+
+UniFi's `ustd-fan-switch.service` selects the mode from the CPU temperature: `table` at boot, `pid` at 85C, `table` again below 50C. Setting only the PID setpoints does nothing in `table` mode, and setting `calc_type` alone lasts until that service writes it again.
+
+On a UX7 (sysid `a69b`) the script:
+
+1. Masks `ustd-fan-switch.service` with a runtime mask and stops it. The mask is in `/run`, so a reboot clears it.
+2. Sets `calc_type` to `pid` and the CPU setpoint to 65 (stock 97).
+3. Leaves `sensor-1`/`sensor-2` (95), `wifi-1`/`wifi-2` (97), and `standby` (11) at stock.
+
+To revert without a reboot, remove the script, then:
+
+```bash
+systemctl unmask --runtime ustd-fan-switch.service
+systemctl start ustd-fan-switch.service   # selects table mode again
+```
+
+This leaves the CPU setpoint at 65 until the next reboot.
+
+**AP mode:** a UX7 adopted as an access point boots to `mesh-mode`, which conflicts with `multi-user.target`. `udm-boot` is enabled for `multi-user.target` only, so expect this script not to run at boot there.
 
 ## What the Script Does
 

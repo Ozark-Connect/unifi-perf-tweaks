@@ -95,7 +95,7 @@ See [docs/emmc-write-pressure.md](docs/emmc-write-pressure.md) and [docs/jvm-gc-
 | [`08-postgresql-ssd-offload.sh`](scripts/08-postgresql-ssd-offload.sh) | 08 | Move the Network app PostgreSQL database (Network 11.0.81+) from eMMC to NVMe SSD | UCG-Fiber/Max with SSD | Stable |
 | [`09-postgresql-ssd-backup.sh`](scripts/09-postgresql-ssd-backup.sh) | 09 | Scheduled PostgreSQL database + globals backups (SSD + compressed eMMC archive) | UCG-Fiber/Max with SSD | Stable |
 | [`10-journald-volatile.sh`](scripts/10-journald-volatile.sh) | 10 | Move system logs to RAM | All UCG | Stable |
-| [`15-fan-control-tuning.sh`](scripts/15-fan-control-tuning.sh) | 15 | Lower fan controller temperature setpoints | UCG / UXG with PID fan control | Stable |
+| [`15-fan-control-tuning.sh`](scripts/15-fan-control-tuning.sh) | 15 | Lower fan controller temperature setpoints | UCG / UXG with PID fan control, UX7 (not yet run on one) | Stable |
 | [`19-sfp-sgmiiplus-eth5.sh`](scripts/19-sfp-sgmiiplus-eth5.sh) | 19 | Force 1st SFP+ port (eth5 / Port 6) to 2.5G | UCG-Fiber / UXG-Fiber | Stable (hold mode: Testing) |
 | [`20-sfp-sgmiiplus.sh`](scripts/20-sfp-sgmiiplus.sh) | 20 | Force 2nd SFP+ port (eth6 / Port 7) to 2.5G | UCG-Fiber / UXG-Fiber | Stable (hold mode: Testing) |
 
@@ -122,6 +122,7 @@ Scripts run alphabetically via `/data/on_boot.d/`. The numbering gives you a sen
 | **UCG-Fiber** | Yes | Yes | Yes | Yes | Yes | **Yes** |
 | **UXG-Fiber** | Yes | Yes | Yes | No SSD | Yes | **Yes** |
 | **UCG-Max** | Yes | Likely | Yes | Yes | No | Firmware image only |
+| **UX7** | Not checked | No | Yes, 6.2.7 | No SSD | No | Bench only, firmware image |
 | **UCG-Ultra** | Likely | Likely | Check `config.fan` | No SSD | No | No |
 | **UCG-Lite** | Likely | Likely | Check `config.fan` | No SSD | No | No |
 | **UCG-Industrial** | Likely | Likely | Check `config.fan` | **Blocked by model check** (no SSD, microSD reserved for NVR) | No | No |
