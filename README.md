@@ -16,7 +16,7 @@ After extended testing, JVM heap parameter tweaks showed minimal measurable impa
 
 The fan controller reverse engineering involved tearing down the `uhwd` PID control loop, mapping the SDB API, and measuring PWM-to-RPM curves to replace the constant-polling scripts that were themselves contributing to eMMC write pressure.
 
-Every script here runs on production gateways serving real users. Through Network Optimizer, these tweaks have run across a large fleet of UCG gateways for several months. This is not theoretical. The PostgreSQL scripts (`08`/`09`), added for Network 11.0.81, are newer and in testing.
+Every script here runs on production gateways serving real users. Through Network Optimizer, these tweaks have run across a large fleet of UCG gateways for several months. This is not theoretical.
 
 Several of these tweaks are already available as one-click deployments through [Network Optimizer](https://github.com/Ozark-Connect/NetworkOptimizer), which handles deployment, version tracking, and updates automatically. The scripts here are the upstream source — use them directly if you prefer manual control, or use Network Optimizer if you want a managed experience.
 
@@ -50,34 +50,24 @@ If you're not comfortable SSH-ing into your gateway and recovering from a bad bo
 
 **All scripts were developed and tested on the UCG-Fiber, and the scripts that do not need an SSD also on the UXG-Fiber.** Through Network Optimizer they run across a large fleet of these gateways. They should work on other UniFi Cloud Gateway and UDM-Pro based devices, but have **not been verified** on those platforms.
 
-### Verified UniFi OS versions (UCG-Fiber / UXG-Fiber)
+### Verified UniFi OS versions
 
-The MongoDB SSD scripts (`06-mongodb-ssd-offload.sh` and `07-mongodb-ssd-backup.sh`) have been end-to-end dogfooded on a UCG-Fiber lab unit against:
+| Model | Newest verified | How |
+|---|---|---|
+| UCG-Fiber | [6.2.7](docs/compat-6.2.7.md) | Firmware image (live on [6.2.6](docs/compat-6.2.6.md)) |
+| UCG-Max | [6.2.7](docs/compat-6.2.7.md) | Firmware image |
+| UXG-Fiber | [6.1.13](docs/compat-6.1.13.md) | Firmware image (live on [6.1.11](docs/compat-6.1.11.md)) |
+| UXG-Max | [6.1.13](docs/compat-6.1.13.md) | Firmware image |
 
-- **UniFi OS 5.0.16** / UniFi Network 10.2.105 - first-run migration, warm reboot, cold boot (power cycle) all verified clean.
-- **UniFi OS 5.1.7 EA** / UniFi Network 10.3.47 - OS upgrade from 5.0.16 verified (the SSD mount path auto-migrated from `/volume1` to `/volume/<uuid>/` and the bind mount re-established on boot without intervention), followed by a Network app upgrade to 10.3.47 with no issues.
-- **UniFi OS 5.1.11 EA** - user-tested, no issues. The scripts are generally Network app version independent; the SSD mount path change was an OS-level change in 5.1.x.
-- **UniFi OS 5.1.19** - boot scripts verified via the [Network Optimizer](https://github.com/Ozark-Connect/NetworkOptimizer) deployment, which ships these scripts (or a superset). The SGMII+ kernel module was additionally verified directly — kernel and `qca-ssdk.ko` unchanged from 5.1.15, with a live load/unload test; see [docs/compat-5.1.19.md](docs/compat-5.1.19.md).
-- **UniFi OS 5.1.21 EA** - boot tweaks 06+07+10+15 verified in effect on a post-upgrade boot (incl. the fan tweak correctly re-tuning after the upgrade reset the SDB to stock), and the SGMII+ module verified directly — `qca-ssdk.ko` byte-identical to 5.1.19, with a live load/unload test; see [docs/compat-5.1.21.md](docs/compat-5.1.21.md).
-- **UniFi OS 5.1.26 EA** - **field-confirmed working on UCG-Fiber and UXG-Fiber** (06+07 on the SSD-equipped UCG-Fiber; SGMII+ module + 10+15 on the UXG-Fiber, our longest-running SGMII+ box; user reports + our own gateways). Statically: the kernel is unchanged and `qca-ssdk.ko` is code-identical to the verified 5.1.19/5.1.21 SSDK (`.text` byte-identical, all SGMII+ symbols and cache offsets intact — the md5 differs only in build-id and embedded build-provenance strings), and all boot-tweak 06+07+10+15 userland dependencies are present in the firmware rootfs. Only the instrumented lab capture (`dmesg`/`kallsyms`) is outstanding; see [docs/compat-5.1.26.md](docs/compat-5.1.26.md).
-- **UniFi OS 5.1.28 EA** - **field-confirmed working on the UCG-Fiber** (SGMII+ module + all four boot tweaks; user reports + our own gateways). Our UXG-Fiber had no 5.1.28 build offered to it (it went 5.1.26 → 6.0.x), so it is not part of the 5.1.28 evidence. Statically: the kernel is unchanged and `qca-ssdk.ko` is **byte-identical to the verified 5.1.26 SSDK** (`cmp` clean; therefore code-identical to 5.1.19/5.1.21 with all SGMII+ symbols and cache offsets intact), and all boot-tweak 06+07+10+15 userland dependencies are present in the firmware rootfs. Only the instrumented lab capture (`dmesg`/`kallsyms`) is outstanding; see [docs/compat-5.1.28.md](docs/compat-5.1.28.md).
-- **UniFi OS 5.1.29** - verified statically on the bench (no gateway on 5.1.29 yet). A full 5.1.28 → 5.1.29 image diff confirmed the kernel and all 361 kernel modules are byte-identical (5.1.29 is a userland patch release); `qca-ssdk.ko` is byte-identical to the verified 5.1.26/5.1.28 SSDK, and all boot-tweak 06+07+10+15 userland dependencies are present. Live checks deferred to a later deploy; see [docs/compat-5.1.29.md](docs/compat-5.1.29.md).
-- **UniFi OS 5.1.30** - verified statically on the bench (no gateway on 5.1.30 yet). A full 5.1.29 → 5.1.30 image diff confirmed the kernel is unchanged and 360 of 361 kernel modules are byte-identical (only the unrelated `ui-hdd-pwrctl.ko` changed; 5.1.30 is a security/maintenance patch release); `qca-ssdk.ko` is byte-identical to the verified 5.1.26/5.1.28/5.1.29 SSDK, and all boot-tweak 06+07+10+15 userland dependencies are present. Live checks deferred to a later deploy; see [docs/compat-5.1.30.md](docs/compat-5.1.30.md).
-- **UniFi OS 5.1.31** - verified statically on the bench (no gateway on 5.1.31 yet). A full 5.1.30 → 5.1.31 image diff confirmed the kernel is unchanged and all 361 kernel modules are byte-identical (5.1.31 is a pure userland maintenance patch: identity/credential stack bump, email templates, and a Debian `unzip` security update); `qca-ssdk.ko` is byte-identical to the verified 5.1.26/5.1.28/5.1.29/5.1.30 SSDK, and all boot-tweak 06+07+10+15 userland dependencies are present. Live checks deferred to a later deploy; see [docs/compat-5.1.31.md](docs/compat-5.1.31.md).
-- **UniFi OS 6.0.5 EA** - **field-confirmed on the UXG-Fiber**: SGMII+ module plus tweaks 10+15, live on a production gateway carrying WAN traffic at 2.5G with zero interface errors, both tweaks correctly re-applying after the upgrade reset stock config. A major release, not a maintenance patch - the userland rebases to **Debian 13 (trixie)** (Python 3.9 → 3.13, syslog-ng 3.x → 4.8.1, GCC 10 → 14). `qca-ssdk.ko` changes for the first time since 5.1.19, but only as a GCC recompile: all 10 SGMII+ symbols present, 114 uniphy/sgmii symbols, identical `.data`/`.bss` sizes, and the `0x690`/`0x6d0` cache offsets confirmed by byte-identical `sfp_read_status` encodings. A UXG-Fiber 5.1.26 control shows the SSDK code is platform-independent (`.text` byte-identical to the UCG-Fiber lineage), ruling out platform as a factor. vermagic is unchanged, so no module rebuild. UXG-Fiber-only because **6.0.5 EA is not released for the UCG-Fiber** (it got there first, reversing the usual order), which also leaves **06+07 unverified** - the UXG-Fiber ships no MongoDB at all. Also closes the kallsyms capture outstanding since 5.1.26; see [docs/compat-6.0.5.md](docs/compat-6.0.5.md).
-- **UniFi OS 6.0.7** - verified statically on the bench, the **first 6.0.x image for the UCG-Fiber** (no gateway on 6.0.7 yet). `qca-ssdk.ko` is `.text`-byte-identical to the live-verified 6.0.5 SSDK (the 40 differing bytes are build provenance), every other common kernel module is `.text`-identical, vermagic is unchanged, and all SGMII+ symbols and cache offsets are intact. All boot-tweak 06+07+10+15 userland dependencies are present, including MongoDB, which makes this the first 6.0.x image where 06+07 could be checked. One flag: the 6.0.7 release notes mention improved SFP negotiation on the UCG-Fiber; that change is not in the SSDK, so the module will load as before, but a runtime interaction with the forced SGMII+ mode can only be ruled out live. Live checks deferred to a lab deploy; see [docs/compat-6.0.7.md](docs/compat-6.0.7.md).
+**If you run `08`, update it before you upgrade to UniFi OS 6.2.6 or later**, which moves the Network app to PostgreSQL 18. Versions of `08` from before 2026-12-28 leave the database on the eMMC after that upgrade, with no failed unit to show it. Already upgraded? See [Upgraded to 6.2.6 with an older 08](docs/postgresql-ssd-offload.md#upgraded-to-626-with-an-older-08). Every earlier version is in [docs/firmware-compatibility.md](docs/firmware-compatibility.md).
 
-In addition, the bind-mount approach (the steady-state runtime behavior) has been in continuous use on a personal UCG-Fiber production gateway for a few months, covering real traffic, Protect coexistence, nightly backups, and the full eMMC-write-pressure scenarios [documented in docs/](docs/emmc-write-pressure.md).
-
-The JVM heap and non-SSD scripts have lighter verification - see each script's own doc for specifics.
-
-If you're running a different model (UDM-Pro, UDM-SE, UCG-Max, UCG-Ultra, etc.), **you need to verify before deploying:**
+If you're running a different model (UDM-Pro, UDM-SE, UCG-Ultra, etc.), **you need to verify before deploying:**
 
 - **eMMC device path** - The diagnostic commands in [docs/emmc-write-pressure.md](docs/emmc-write-pressure.md) assume `/dev/mmcblk0`. Run `lsblk` first to confirm your device's eMMC path; no boot script hardcodes it, but the research commands do.
 - **SSD mount point** - SSD scripts auto-detect `/volume1` (UniFi OS 5.0.x) and `/volume/<uuid>/` (UniFi OS 5.1.7+ EA), falling back to whatever `/dev/md3` is mounted as. Other models may use a completely different mount path that the auto-detection won't catch - check `lsblk` and `mount` on your device first, and extend `detect_ssd_mount()` in the script if you need to support a different scheme. (UDM models are blocked by a separate model check anyway, so this only matters if you're adapting the scripts for unsupported hardware.)
-- **MongoDB data path** - Scripts assume `/data/unifi/data/db`. Confirm with `findmnt` or `ls /data/unifi/data/`.
+- **Database path** - `08` and `09` assume `/data/postgresql/<version>/apps` (Network 11.0.81 and later). `06` and `07` assume `/data/unifi/data/db` (MongoDB, Network 10.x and earlier).
 - **Fan PID categories** - The fan tuning script uses category names from the UCG-Fiber (`cpu`, `hdd`, `rtl8372`, `rtl8261`). Your model will have different hardware and different category names. Always check `config.fan` first - see the [fan tuning docs](docs/fan-control-tuning.md#before-you-apply-check-your-model).
-- **Service names** - `uhwd.service`, `unifi.service`, `systemd-journald` should be consistent, but verify.
+- **Service names** - `ufcd.service` (`uhwd.service` before UniFi OS 6.0), `unifi.service`, `systemd-journald` should be consistent, but verify.
 
 **When in doubt, read the script, check the paths on your device, and test manually before adding to `/data/on_boot.d/`.**
 
@@ -87,7 +77,7 @@ If you're running a different model (UDM-Pro, UDM-SE, UCG-Max, UCG-Ultra, etc.),
 
 UniFi Cloud Gateways (particularly models with CPU-attached network ports like the UCG-Fiber's SFP+ interfaces) suffer from intermittent packet loss caused by:
 
-1. **eMMC write pressure** - MongoDB, journald, and syslog all write to eMMC flash by default. The eMMC flash controller's garbage collection stalls I/O and freezes `ubios-udapi-server`, dropping packets for 30+ minute windows.
+1. **eMMC write pressure** - The Network app's database (PostgreSQL, or MongoDB before Network 11.0.81), journald, and syslog all write to eMMC flash by default. The eMMC flash controller's garbage collection stalls I/O and freezes `ubios-udapi-server`, dropping packets for 30+ minute windows.
 
 2. **JVM garbage collection** - The UniFi controller's GraalVM Serial GC produces Full GC pauses (150-350ms) every 30-70 seconds. After extensive profiling, JVM heap parameter tuning showed minimal impact on this behavior - the real fix turned out to be eliminating eMMC write pressure (item 1 above), which was the actual bottleneck causing packet loss during GC windows.
 
@@ -102,19 +92,19 @@ See [docs/emmc-write-pressure.md](docs/emmc-write-pressure.md) and [docs/jvm-gc-
 | [`05-jvm-heap-tuning.sh`](scripts/05-jvm-heap-tuning.sh) | 05 | Lock JVM heap to prevent GC thrashing | All UCG | **Low impact** |
 | [`06-mongodb-ssd-offload.sh`](scripts/06-mongodb-ssd-offload.sh) | 06 | Move MongoDB from eMMC to NVMe SSD | UCG with NVMe SSD | Stable |
 | [`07-mongodb-ssd-backup.sh`](scripts/07-mongodb-ssd-backup.sh) | 07 | Scheduled MongoDB backups (SSD + eMMC failover) | UCG with NVMe SSD | Stable |
-| [`08-postgresql-ssd-offload.sh`](scripts/08-postgresql-ssd-offload.sh) | 08 | Move the Network app PostgreSQL database (Network 11.0.81+) from eMMC to NVMe SSD | UCG-Fiber/Max with SSD | **Testing** |
-| [`09-postgresql-ssd-backup.sh`](scripts/09-postgresql-ssd-backup.sh) | 09 | Scheduled PostgreSQL database + globals backups (SSD + compressed eMMC archive) | UCG-Fiber/Max with SSD | **Testing** |
+| [`08-postgresql-ssd-offload.sh`](scripts/08-postgresql-ssd-offload.sh) | 08 | Move the Network app PostgreSQL database (Network 11.0.81+) from eMMC to NVMe SSD | UCG-Fiber/Max with SSD | Stable |
+| [`09-postgresql-ssd-backup.sh`](scripts/09-postgresql-ssd-backup.sh) | 09 | Scheduled PostgreSQL database + globals backups (SSD + compressed eMMC archive) | UCG-Fiber/Max with SSD | Stable |
 | [`10-journald-volatile.sh`](scripts/10-journald-volatile.sh) | 10 | Move system logs to RAM | All UCG | Stable |
-| [`15-fan-control-tuning.sh`](scripts/15-fan-control-tuning.sh) | 15 | Lower fan controller temperature setpoints | UCG with uhwd PID fan control | Stable |
+| [`15-fan-control-tuning.sh`](scripts/15-fan-control-tuning.sh) | 15 | Lower fan controller temperature setpoints | UCG / UXG with PID fan control, UX7 | Stable |
 | [`19-sfp-sgmiiplus-eth5.sh`](scripts/19-sfp-sgmiiplus-eth5.sh) | 19 | Force 1st SFP+ port (eth5 / Port 6) to 2.5G | UCG-Fiber / UXG-Fiber | Stable (hold mode: Testing) |
 | [`20-sfp-sgmiiplus.sh`](scripts/20-sfp-sgmiiplus.sh) | 20 | Force 2nd SFP+ port (eth6 / Port 7) to 2.5G | UCG-Fiber / UXG-Fiber | Stable (hold mode: Testing) |
-| [`25-pppoe-gro.sh`](scripts/25-pppoe-gro.sh) | 25 | GRO/GSO for PPPoE WAN downloads (kernel module) | UCG-Fiber, UniFi OS 6.0.11 to 6.0.13, 6.0.15 to 6.0.17, 6.0.19, 6.1.7 EA, 6.1.11 | **Testing** |
+| [`25-pppoe-gro.sh`](scripts/25-pppoe-gro.sh) | 25 | GRO/GSO for PPPoE WAN downloads (kernel module) | UCG-Fiber, UniFi OS 6.0.11 to 6.0.13, 6.0.15 to 6.0.17, 6.0.19, 6.1.7 EA, 6.1.11, 6.2.6, 6.2.7 | **Testing** |
 
 > **SGMII+ (`19` / `20`):** The existing boot-time 2.5G setup remains the default (`hold=0`), with the stock QCA SFP callback and no persistent watcher. After an SFP event, a SerDes reversion to 1G does not establish a working 1G data path; traffic may remain unavailable until a planned gateway reboot. Both port-specific modules use a common implementation. Optional `hold=1` keeps SGMII+ across SFP events and adds bounded recovery monitoring; this mode is **Testing**. Enable it for at most one port, because the QCA SFP driver hook is shared. A second hold request is rejected without loading a module for that port; use a port-specific flag, rather than the global flag, when both loaders are installed. The other port can use the default mode; concurrent dual-port operation and the new hold modes still require hardware acceptance. See [modes and port mapping](docs/sfp-sgmiiplus.md#module-modes). For installation, updates and rollback, replace the appropriate files and use a planned gateway reboot, rather than unloading a running module.
 
 > **PPPoE GRO (`25`):** Backport of the Linux 7.2 PPPoE GRO/GSO offload. On a PPPoE WAN with Smart Queues, downloads no longer cross the CPU packet by packet: two TCP downloads went from 500-700 to 800-870 Mbit/s and CPU per bit dropped by 20-40 % on a UCG-Fiber. QUIC/UDP is not aggregated. The module is bound to one verified kernel build and refuses to load on any other; with it, a Smart Queues rate lets about 2 % more IPv4 and 4 % more IPv6 TCP traffic through. See [docs/pppoe-gro.md](docs/pppoe-gro.md).
 
-> **PostgreSQL SSD offload and backup (`08` / `09`):** UniFi Network 11.0.81 migrates the Network app from MongoDB to PostgreSQL, so `06` and `07` no longer cover the live database. `08` moves the Network app's PostgreSQL cluster (`14/apps`) to the SSD. `09` backs it up daily to the SSD and weekly to the eMMC. Both are in testing: field-verified on UCG-Fiber gateways (first migration, reboot, and a UniFi OS 6.0.10 to 6.0.11 upgrade while offloaded), not yet released through Network Optimizer. See [docs/postgresql-ssd-offload.md](docs/postgresql-ssd-offload.md) and [docs/postgresql-ssd-backup.md](docs/postgresql-ssd-backup.md).
+> **PostgreSQL SSD offload and backup (`08` / `09`):** UniFi Network 11.0.81 migrates the Network app from MongoDB to PostgreSQL, so `06` and `07` no longer cover the live database. `08` moves the Network app's PostgreSQL cluster to the SSD, and follows it from PostgreSQL 14 to 18 on UniFi OS 6.2.6. `09` backs it up daily to the SSD and weekly to the eMMC. Both are field-verified on UCG-Fiber gateways (first migration, reboots, and UniFi OS upgrades while offloaded, 6.2.6 included), and available through Network Optimizer. See [docs/postgresql-ssd-offload.md](docs/postgresql-ssd-offload.md) and [docs/postgresql-ssd-backup.md](docs/postgresql-ssd-backup.md).
 > **JVM heap tuning (`05`):** After extended profiling across 5+ heap configurations, JVM parameter tweaks showed minimal measurable impact on GC pause behavior. The stock GraalVM Serial GC configuration is already reasonably tuned. The real wins came from eliminating eMMC write pressure (scripts `06` and `10`). The script is included for reference but is not a recommended deployment.
 
 ### Boot Order
@@ -131,11 +121,12 @@ Scripts run alphabetically via `/data/on_boot.d/`. The numbering gives you a sen
 - **If you add your own boot scripts** that touch the database or unifi (mongodump, psql, API calls, etc.), number them >= `10` so they run after `06` or `08`. A failed or skipped offload leaves the database on the eMMC, so check the bind mount before you rely on it.
 ### Model Compatibility
 
-| Model | journald | JVM heap | Fan tuning | MongoDB SSD | SFP+ 2.5G | Tested? |
+| Model | journald | JVM heap | Fan tuning | Database SSD | SFP+ 2.5G | Tested? |
 |---|---|---|---|---|---|---|
 | **UCG-Fiber** | Yes | Yes | Yes | Yes | Yes | **Yes** |
 | **UXG-Fiber** | Yes | Yes | Yes | No SSD | Yes | **Yes** |
-| **UCG-Max** | Likely | Likely | Check `config.fan` | Allowed, unverified | No | No |
+| **UCG-Max** | Yes | Likely | Yes | Yes | No | Firmware image only |
+| **UX7** | Not checked | No | Yes: 5.2.17, 5.2.18, 6.2.7 | No SSD | No | Yes, fan tuning only |
 | **UCG-Ultra** | Likely | Likely | Check `config.fan` | No SSD | No | No |
 | **UCG-Lite** | Likely | Likely | Check `config.fan` | No SSD | No | No |
 | **UCG-Industrial** | Likely | Likely | Check `config.fan` | **Blocked by model check** (no SSD, microSD reserved for NVR) | No | No |
@@ -147,9 +138,9 @@ Scripts run alphabetically via `/data/on_boot.d/`. The numbering gives you a sen
 
 "Check `config.fan`" means: run the diagnostic command in the [fan tuning docs](docs/fan-control-tuning.md#before-you-apply-check-your-model) to see what PID categories your model has. The script safely skips categories that don't exist.
 
-"Allowed, unverified" means: the SSD scripts will run on UCG-Max (same NVMe SSD layout as UCG-Fiber, same `unifi-mongodb.service` stack), but no one has soak-tested them on that hardware. If you're running UCG-Max, **make a full controller backup from the UI first**, watch the first reboot carefully, and open an issue if anything misbehaves.
+"Firmware image only" means: every dependency was checked in that model's own firmware image, but we have not run the scripts on that hardware ourselves. **Make a full controller backup from the UI first**, and watch the first reboot.
 
-"Blocked by model check" means: the SSD scripts (`06-mongodb-ssd-offload.sh` and `07-mongodb-ssd-backup.sh`) read the device model from `ubnt-device-info` / `/proc/ubnthal/system.info` at the top and refuse to run on anything other than UCG-Fiber or UCG-Max. On UDM models the reasoning depends on the specific hardware:
+"Blocked by model check" means: the SSD scripts (`06` to `09`) read the device model from `ubnt-device-info` / `/proc/ubnthal/system.info` at the top and refuse to run on anything other than UCG-Fiber or UCG-Max. On UDM models the reasoning depends on the specific hardware:
 
 - **UDM-SE: already on SSD, confirmed.** On a UDM-SE, `/dev/sda5` (the 119 GB internal SATA SSD) is mounted at `/ssd1`, and MongoDB data lives at `/ssd1/.data/unifi/data/db`. Ubiquiti already put the database on the fast storage - there's nothing to offload. Running these scripts is pointless.
 - **UDM-Pro Max: same arrangement, inferred.** UDM-Pro Max ships with an internal SSD and almost certainly uses the same layout as UDM-SE, though we haven't first-hand verified it.
@@ -206,8 +197,8 @@ git log --oneline HEAD@{1}..HEAD   # see what changed
 Then push whichever scripts were updated (overwriting the existing file is fine):
 
 ```bash
-scp scripts/06-mongodb-ssd-offload.sh root@<gateway-ip>:/data/on_boot.d/
-ssh root@<gateway-ip> "chmod +x /data/on_boot.d/06-mongodb-ssd-offload.sh"
+scp scripts/08-postgresql-ssd-offload.sh root@<gateway-ip>:/data/on_boot.d/
+ssh root@<gateway-ip> "chmod +x /data/on_boot.d/08-postgresql-ssd-offload.sh"
 ```
 
 When the new version actually takes effect depends on what kind of script it is:
@@ -265,7 +256,8 @@ Every script is designed to be safely reversible:
 
 - **journald & JVM heap:** The config files (`/etc/systemd/journald.conf`, `/etc/default/unifi`) are on the overlay filesystem but are **preserved across reboots** - removing the boot script alone does not revert them. You must manually restore stock values (see each script's docs for the sed commands) or wait for a UniFi OS upgrade, which resets the overlay. Either way, remove the boot script first so it doesn't re-apply on the next boot.
 - **PPPoE GRO:** `rmmod pppoe_gro` (stop downloads first) takes effect immediately; `touch /data/pppoe-gro/disable` or removing the boot script makes it permanent. See [docs/pppoe-gro.md](docs/pppoe-gro.md#reverting).
-- **Fan tuning:** `systemctl restart uhwd` immediately resets `config.fan` to defaults (the fan config lives in SDB runtime state, not a file). Remove the boot script to make it permanent.
+- **Fan tuning:** Remove the boot script, then follow [Reverting](docs/fan-control-tuning.md#reverting) in its doc.
+- **PostgreSQL SSD:** See [Reverting](docs/postgresql-ssd-offload.md#reverting) in its doc. Follow the order there.
 - **MongoDB SSD:** See [docs/recovery.md](docs/recovery.md) for the full rollback guide. It covers four scenarios, because the right path depends on *why* you're rolling back: **Path D** (first-run install rollback - use when you just deployed `06` and something went wrong, or you changed your mind within minutes), **Path A** (live-migrate back to eMMC with current data - use when the SSD is healthy and you want off the offload after running it for a while, ~95% of rollbacks), **Path B** (mongorestore from the latest `07-mongodb-ssd-backup.sh` dump - use when the SSD or its data is broken), or **Path C** (nuclear fallback on the pre-deploy eMMC snapshot - stale, only use if Paths A and B both fail). In every path, stop `unifi-mongodb.service` *before* `umount` - the unmount fails with EBUSY while mongod has files open on the bind mount, and a plain `systemctl stop unifi` does not stop mongod (it's owned by a separate unit).
 
 ## Contributing

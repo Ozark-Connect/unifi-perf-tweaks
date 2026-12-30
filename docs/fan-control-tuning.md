@@ -1,7 +1,7 @@
 # fan-control-tuning
 
 **Script:** [`scripts/15-fan-control-tuning.sh`](../scripts/15-fan-control-tuning.sh)
-**Compatibility:** Any UCG model with `uhwd`/`ufcd` + SDB fan control (UCG-Fiber, UCG-Max, others with PID-controlled fans)
+**Compatibility:** Any UCG model with `uhwd`/`ufcd` + SDB fan control (UCG-Fiber, UCG-Max, others with PID-controlled fans), and the [UniFi Express 7](#unifi-express-7-ux7)
 **Risk level:** Low - uses the official SDB API, non-persistent (resets when the fan daemon restarts)
 
 ## Problem
@@ -47,6 +47,97 @@ Writing `config.fan` to SDB never triggers a re-read on its own, so the **owning
 Confirmed on a UXG-Fiber running 6.0.5: with the CPU setpoint at 45 °C against a 58 °C CPU, the fan stayed pinned at its 15% floor (pwm 38) through a `uhwd` restart. Restarting `ufcd` instead ramped it immediately — pwm 38 → 82 → 127 → 195 → 204, and 1,927 → 7,021 rpm — then settled back to the floor once temperatures dropped below the tuned setpoints.
 
 The script detects the owner at runtime with `systemctl cat ufcd.service`, so one script covers both generations.
+
+## UniFi Express 7 (UX7)
+
+| UniFi OS | Result |
+|---|---|
+| 6.2.7 | **Live** on two UX7s on 2026-12-30, one as the gateway and one in AP mode. Also bench tested |
+| 5.2.17, 5.2.18 | Bench tested. The fan code is byte-identical between the two |
+
+A bench test runs the image's own fan code against simulated sensors. A reboot with the script installed passed in AP mode. Not yet tested: a gateway-mode reboot, a UniFi OS upgrade with the script installed, and 5.2.x on real hardware.
+
+The UX7 has two fan modes, and stock starts in the one that stops the fan:
+
+| Mode | CPU below 85C | CPU 85-105C | CPU above 105C |
+|---|---|---|---|
+| `table` (stock default) | **0%, fan off** | 11% | 0% |
+| `pid`, stock setpoints (CPU 97) | 11% | 11%, then ramps above 97C | Ramps |
+| `pid`, this script (CPU 65) | 11%, ramps above 65C | Ramps | Ramps |
+
+UniFi's `ustd-fan-switch.service` selects the mode from the CPU temperature: `table` at boot, `pid` at 85C, `table` again below 50C. Once a UX7 has reached 85C it rarely cools below 50C, so the fan then stays on.
+
+The service saves its mode in `/tmp/ustd-switch-state`. If that file exists at start, the service restores the saved mode. If it is missing, it sets `table` mode. UniFi OS 6.2.7 mounts `/tmp` in RAM at boot, so the file is gone after every reboot. 5.2.17 and 5.2.18 do not enable that mount. The script itself is the same in 5.2.17 and 6.2.7.
+
+The service's log, `/var/log/ustd/ustd_switch.log`, shows this across an upgrade from 5.2.17 to 6.2.7:
+
+```
+23:33:17 - CPU = 57.3 C (state: state_2), Fan RPM: 1603, PWM: 36
+23:33:20 - Script terminated. Saving state: state_2
+23:35:20 - Initialization: Setting fan to Table mode
+23:35:21 - CPU = 54.7 C (state: state_1), Fan RPM: 0, PWM: 0
+```
+
+`state_1` is `table` mode. The other states are `pid`. The "Initialization" line appears only when the state file is missing. AP mode starts the same service from `mesh-mode.service`, so it is affected too.
+
+A UX7 that levels off below 85C keeps its fan off. One that reaches 85C starts it: another UX7 owner reported 0 RPM after the 6.2.7 upgrade with the CPU in the low 80s, then a fan start without a change, at about 1,650-1,700 RPM.
+
+That owner then lowered the 85C argument to 65 with a systemd override. By the service's code, the fan would still be off at each boot until the CPU reaches 65C, then run in `pid` mode at the stock setpoints. We have not tested this. This script starts the fan at boot and ramps it from 65C.
+
+Setting only the PID setpoints does nothing in `table` mode, and setting `calc_type` alone lasts until that service writes it again.
+
+On a UX7 (sysid `a69b`) the script:
+
+1. Masks `ustd-fan-switch.service` with a runtime mask and stops it. The mask is in `/run`, so a reboot clears it.
+2. Sets `calc_type` to `pid` and the CPU setpoint to 65 (stock 97).
+3. Leaves `sensor-1`/`sensor-2` (95), `wifi-1`/`wifi-2` (97), and `standby` (11) at stock.
+
+To revert without a reboot:
+
+```bash
+rm /data/on_boot.d/15-fan-control-tuning.sh
+systemctl stop ustd-fan-switch.service
+python3 << 'EOF'
+import threading, time
+from ustd.statusdb.sdb_client import SDBClient
+c = SDBClient()
+threading.Thread(target=c.run, daemon=True).start()
+time.sleep(1)
+fan = c.get("config.fan")
+fan["PID"]["cpu"][0] = 97
+fan["standby"] = 11
+fan["calc_type"] = "table"
+c.update("config.fan", fan)
+time.sleep(1)
+EOF
+systemctl restart "$(systemctl cat ufcd.service >/dev/null 2>&1 && echo ufcd || echo uhwd)"
+systemctl unmask --runtime ustd-fan-switch.service
+rm -f /tmp/ustd-switch-state
+systemctl start ustd-fan-switch.service
+```
+
+The fan then stops within about 3 minutes if the CPU is below 85C. That is stock behavior. Do not use the general [Reverting](#reverting) steps on a UX7: they write the UCG-Fiber setpoints.
+
+The fan can take about 2 minutes to respond. UniFi's fan daemon waits 120 seconds after each start before it first sets the speed, and until then the fan holds its last speed.
+
+### Measured results (6.2.7)
+
+| | Fan | CPU | 5 GHz radio |
+|---|---|---|---|
+| Gateway, before the upgrade to 6.2.7 | 1,605 RPM | 57C | 65C |
+| Gateway, stock 6.2.7, first 78 minutes after boot | 0 | 81C peak | 90C |
+| Gateway, 12 minutes after the fan started | 1,609 RPM (peak 5,800) | 56C | 65C |
+| AP mode, stock 6.2.7, 100 minutes after boot | 0 | 79C | 87C |
+| AP mode, 7 minutes after the fan started | 1,750 RPM (peak 5,900) | 55C | 62C |
+| AP mode, 5 minutes after a reboot with the script | 1,687 RPM | 54C | 63C |
+
+The 11% minimum reads back as PWM 36 on a real UX7, not 28.
+
+### AP mode
+
+A UX7 adopted as an access point boots to `mesh-mode.target`, which conflicts with `multi-user.target`. `udm-boot` is enabled for `multi-user.target` only, so it does not run scripts in `/data/on_boot.d/` there. This is the same on 5.2.17, 5.2.18, and 6.2.7.
+
+To run the script at boot in AP mode, start it from a oneshot unit with `WantedBy=mesh-mode.target multi-user.target` and `After=usdbd.service ufcd.service uhwd.service ustd-fan-switch.service`. NetworkOptimizer installs such a unit.
 
 ## What the Script Does
 

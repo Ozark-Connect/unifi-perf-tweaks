@@ -1,0 +1,29 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  postgresql-ssd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PostgreSQL 14 and 18 (no default clusters)
+        # The real-PostgreSQL test runs the heal: a temporary 14 server, pg_dump and
+        # pg_restore with the 18 client, into a running 18 server.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-common
+          echo 'create_main_cluster = false' | sudo tee -a /etc/postgresql-common/createcluster.conf
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-14 postgresql-18
+          sudo install -d -o postgres -g postgres -m 2775 /var/run/postgresql
+      - name: Run 08 and 09 against a temporary root
+        # Real bind and tmpfs mounts need root in a private mount namespace.
+        # PG_REAL_REQUIRED turns a skipped real-PostgreSQL test into a failure.
+        run: sudo PG_REAL_REQUIRED=1 unshare -m --propagation private python3 -I tests/postgresql-ssd/test_offload.py
