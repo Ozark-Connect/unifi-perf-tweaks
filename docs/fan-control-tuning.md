@@ -55,7 +55,7 @@ The script detects the owner at runtime with `systemctl cat ufcd.service`, so on
 | 6.2.7 | **Live** on two UX7s on 2026-12-30, one as the gateway and one in AP mode. Also bench tested |
 | 5.2.17, 5.2.18 | Bench tested. The fan code is byte-identical between the two |
 
-A bench test runs the image's own fan code against simulated sensors. A reboot with the script installed is not yet tested.
+A bench test runs the image's own fan code against simulated sensors. A reboot with the script installed passed in AP mode. Not yet tested: a gateway-mode reboot, a UniFi OS upgrade with the script installed, and 5.2.x on real hardware.
 
 The UX7 has two fan modes, and stock starts in the one that stops the fan:
 
@@ -77,16 +77,33 @@ On a UX7 (sysid `a69b`) the script:
 2. Sets `calc_type` to `pid` and the CPU setpoint to 65 (stock 97).
 3. Leaves `sensor-1`/`sensor-2` (95), `wifi-1`/`wifi-2` (97), and `standby` (11) at stock.
 
-To revert without a reboot, remove the script, then:
+To revert without a reboot:
 
 ```bash
+rm /data/on_boot.d/15-fan-control-tuning.sh
+systemctl stop ustd-fan-switch.service
+python3 << 'EOF'
+import threading, time
+from ustd.statusdb.sdb_client import SDBClient
+c = SDBClient()
+threading.Thread(target=c.run, daemon=True).start()
+time.sleep(1)
+fan = c.get("config.fan")
+fan["PID"]["cpu"][0] = 97
+fan["standby"] = 11
+fan["calc_type"] = "table"
+c.update("config.fan", fan)
+time.sleep(1)
+EOF
+systemctl restart "$(systemctl cat ufcd.service >/dev/null 2>&1 && echo ufcd || echo uhwd)"
 systemctl unmask --runtime ustd-fan-switch.service
-systemctl start ustd-fan-switch.service   # selects table mode again
+rm -f /tmp/ustd-switch-state
+systemctl start ustd-fan-switch.service
 ```
 
-This leaves the CPU setpoint at 65 until the next reboot.
+The fan then stops within about 3 minutes if the CPU is below 85C. That is stock behavior. Do not use the general [Reverting](#reverting) steps on a UX7: they write the UCG-Fiber setpoints.
 
-The fan can take about 2 minutes to respond. UniFi's fan daemon waits 120 seconds after each start before it first sets the speed.
+The fan can take about 2 minutes to respond. UniFi's fan daemon waits 120 seconds after each start before it first sets the speed, and until then the fan holds its last speed.
 
 ### Measured results (6.2.7)
 
@@ -96,9 +113,16 @@ The fan can take about 2 minutes to respond. UniFi's fan daemon waits 120 second
 | Gateway, stock 6.2.7, 77 minutes after boot | 0 | 80C | 90C |
 | Gateway, 12 minutes after the fan started | 1,609 RPM (peak 5,800) | 56C | 65C |
 | AP mode, stock 6.2.7, 100 minutes after boot | 0 | 79C | 87C |
-| AP mode, 4 minutes after the fan started | 5,844 RPM, still cooling | 61C | 67C |
+| AP mode, 7 minutes after the fan started | 1,750 RPM (peak 5,900) | 55C | 62C |
+| AP mode, 5 minutes after a reboot with the script | 1,687 RPM | 54C | 63C |
 
-**AP mode:** a UX7 adopted as an access point boots to `mesh-mode`, which conflicts with `multi-user.target`. `udm-boot` is enabled for `multi-user.target` only, so expect this script not to run at boot there. Run it by hand, or start it from `mesh-mode`.
+The 11% minimum reads back as PWM 36 on a real UX7, not 28.
+
+### AP mode
+
+A UX7 adopted as an access point boots to `mesh-mode.target`, which conflicts with `multi-user.target`. `udm-boot` is enabled for `multi-user.target` only, so it does not run scripts in `/data/on_boot.d/` there. This is the same on 5.2.17, 5.2.18, and 6.2.7.
+
+To run the script at boot in AP mode, start it from a oneshot unit with `WantedBy=mesh-mode.target multi-user.target` and `After=usdbd.service ufcd.service uhwd.service ustd-fan-switch.service`. NetworkOptimizer installs such a unit.
 
 ## What the Script Does
 
