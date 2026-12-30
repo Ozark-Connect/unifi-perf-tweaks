@@ -67,7 +67,22 @@ The UX7 has two fan modes, and stock starts in the one that stops the fan:
 
 UniFi's `ustd-fan-switch.service` selects the mode from the CPU temperature: `table` at boot, `pid` at 85C, `table` again below 50C. Once a UX7 has reached 85C it rarely cools below 50C, so the fan then stays on.
 
-The service saves its mode in `/tmp/ustd-switch-state`. UniFi OS 6.2.7 mounts `/tmp` in RAM at boot, and 5.2.17 and 5.2.18 do not enable that mount. This is the likely reason the fan kept running across reboots on 5.2.x and stopped after the 6.2.7 upgrade.
+The service saves its mode in `/tmp/ustd-switch-state`. If that file exists at start, the service restores the saved mode. If it is missing, it sets `table` mode. UniFi OS 6.2.7 mounts `/tmp` in RAM at boot, so the file is gone after every reboot. 5.2.17 and 5.2.18 do not enable that mount. The script itself is the same in 5.2.17 and 6.2.7.
+
+The service's log, `/var/log/ustd/ustd_switch.log`, shows this across an upgrade from 5.2.17 to 6.2.7:
+
+```
+23:33:17 - CPU = 57.3 C (state: state_2), Fan RPM: 1603, PWM: 36
+23:33:20 - Script terminated. Saving state: state_2
+23:35:20 - Initialization: Setting fan to Table mode
+23:35:21 - CPU = 54.7 C (state: state_1), Fan RPM: 0, PWM: 0
+```
+
+`state_1` is `table` mode. The other states are `pid`. The "Initialization" line appears only when the state file is missing. AP mode starts the same service from `mesh-mode.service`, so it is affected too.
+
+A UX7 that levels off below 85C keeps its fan off. One that reaches 85C starts it: another UX7 owner reported 0 RPM after the 6.2.7 upgrade with the CPU in the low 80s, then a fan start without a change, at about 1,650-1,700 RPM.
+
+That owner then lowered the 85C argument to 65 with a systemd override. By the service's code, the fan would still be off at each boot until the CPU reaches 65C, then run in `pid` mode at the stock setpoints. We have not tested this. This script starts the fan at boot and ramps it from 65C.
 
 Setting only the PID setpoints does nothing in `table` mode, and setting `calc_type` alone lasts until that service writes it again.
 
@@ -110,7 +125,7 @@ The fan can take about 2 minutes to respond. UniFi's fan daemon waits 120 second
 | | Fan | CPU | 5 GHz radio |
 |---|---|---|---|
 | Gateway, before the upgrade to 6.2.7 | 1,605 RPM | 57C | 65C |
-| Gateway, stock 6.2.7, 77 minutes after boot | 0 | 80C | 90C |
+| Gateway, stock 6.2.7, first 78 minutes after boot | 0 | 81C peak | 90C |
 | Gateway, 12 minutes after the fan started | 1,609 RPM (peak 5,800) | 56C | 65C |
 | AP mode, stock 6.2.7, 100 minutes after boot | 0 | 79C | 87C |
 | AP mode, 7 minutes after the fan started | 1,750 RPM (peak 5,900) | 55C | 62C |
