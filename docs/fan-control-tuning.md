@@ -50,7 +50,12 @@ The script detects the owner at runtime with `systemctl cat ufcd.service`, so on
 
 ## UniFi Express 7 (UX7)
 
-Checked on UniFi OS 6.2.7 (`UXMAX.ipq5322.v6.2.7.52992db.261229.1841`) by running the image's own `usdbd`, `uhwd`, and fan state machine against simulated sensors. Not yet run on a UX7.
+| UniFi OS | Result |
+|---|---|
+| 6.2.7 | **Live** on two UX7s on 2026-12-30, one as the gateway and one in AP mode. Also bench tested |
+| 5.2.17, 5.2.18 | Bench tested. The fan code is byte-identical between the two |
+
+A bench test runs the image's own fan code against simulated sensors. A reboot with the script installed is not yet tested.
 
 The UX7 has two fan modes, and stock starts in the one that stops the fan:
 
@@ -60,7 +65,11 @@ The UX7 has two fan modes, and stock starts in the one that stops the fan:
 | `pid`, stock setpoints (CPU 97) | 11% | 11%, then ramps above 97C | Ramps |
 | `pid`, this script (CPU 65) | 11%, ramps above 65C | Ramps | Ramps |
 
-UniFi's `ustd-fan-switch.service` selects the mode from the CPU temperature: `table` at boot, `pid` at 85C, `table` again below 50C. Setting only the PID setpoints does nothing in `table` mode, and setting `calc_type` alone lasts until that service writes it again.
+UniFi's `ustd-fan-switch.service` selects the mode from the CPU temperature: `table` at boot, `pid` at 85C, `table` again below 50C. Once a UX7 has reached 85C it rarely cools below 50C, so the fan then stays on.
+
+The service saves its mode in `/tmp/ustd-switch-state`. UniFi OS 6.2.7 mounts `/tmp` in RAM at boot, and 5.2.17 and 5.2.18 do not enable that mount. This is the likely reason the fan kept running across reboots on 5.2.x and stopped after the 6.2.7 upgrade.
+
+Setting only the PID setpoints does nothing in `table` mode, and setting `calc_type` alone lasts until that service writes it again.
 
 On a UX7 (sysid `a69b`) the script:
 
@@ -77,7 +86,19 @@ systemctl start ustd-fan-switch.service   # selects table mode again
 
 This leaves the CPU setpoint at 65 until the next reboot.
 
-**AP mode:** a UX7 adopted as an access point boots to `mesh-mode`, which conflicts with `multi-user.target`. `udm-boot` is enabled for `multi-user.target` only, so expect this script not to run at boot there.
+The fan can take about 2 minutes to respond. UniFi's fan daemon waits 120 seconds after each start before it first sets the speed.
+
+### Measured results (6.2.7)
+
+| | Fan | CPU | 5 GHz radio |
+|---|---|---|---|
+| Gateway, before the upgrade to 6.2.7 | 1,605 RPM | 57C | 65C |
+| Gateway, stock 6.2.7, 77 minutes after boot | 0 | 80C | 90C |
+| Gateway, 12 minutes after the fan started | 1,609 RPM (peak 5,800) | 56C | 65C |
+| AP mode, stock 6.2.7, 100 minutes after boot | 0 | 79C | 87C |
+| AP mode, 4 minutes after the fan started | 5,844 RPM, still cooling | 61C | 67C |
+
+**AP mode:** a UX7 adopted as an access point boots to `mesh-mode`, which conflicts with `multi-user.target`. `udm-boot` is enabled for `multi-user.target` only, so expect this script not to run at boot there. Run it by hand, or start it from `mesh-mode`.
 
 ## What the Script Does
 
